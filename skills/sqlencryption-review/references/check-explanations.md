@@ -40,10 +40,10 @@ For step-by-step operational guides (TDE setup, TLS config, key rotation, crypto
 | A1 | TDE | TDE not enabled on user database | Warning / Critical |
 | A2 | TDE | TDE encryption scan in progress | Info |
 | A3 | TDE | TDE certificate not backed up | Critical |
-| A4 | TDE | TDE certificate expired or expiring | Critical / Warning |
+| A4 | TDE | TDE certificate expired or expiring | Warning / Critical (also backup cert) |
 | A5 | TDE | DEK using non-AES_256 algorithm | Critical / Warning |
 | A6 | TDE | Multiple databases sharing one TDE certificate | Warning |
-| A7 | TDE | TDE on master / model / msdb | Info |
+| A7 | TDE | tempdb encrypted because a user DB uses TDE | Info |
 | A8 | TDE | tempdb encrypted but no user DB encrypted | Warning |
 | A9 | Always Encrypted | Deterministic encryption on non-searchable columns | Info |
 | A10 | Always Encrypted | Randomized encryption with no secure enclave | Warning |
@@ -189,14 +189,15 @@ HRPortal      0            -- Critical: name contains 'HR', a sensitive pattern
 ### A2 — TDE encryption scan in progress
 
 **What it means**
-When TDE is first enabled (or re-keyed), SQL Server performs a background scan to encrypt every page in the database. `encryption_state = 2` means encryption is in progress; `encryption_state = 4` means decryption is in progress (TDE being removed). The scan is I/O-intensive and proportional to database size.
+When TDE is first enabled (or re-keyed), SQL Server performs a background scan to encrypt every page in the database. `encryption_state = 2` means encryption is in progress; `4` means a key change is in progress; `5` means decryption is in progress (TDE being removed); `6` means a protection change is in progress (the certificate or asymmetric key protecting the DEK is being replaced). The encryption and decryption scans are I/O-intensive and proportional to database size.
 
 **How to spot it**
 ```sql
+-- encryption_state_desc exists on SQL Server 2019+ only; on older versions select encryption_state alone
 SELECT d.name, dek.encryption_state, dek.encryption_state_desc, dek.percent_complete
 FROM sys.dm_database_encryption_keys dek
 JOIN sys.databases d ON dek.database_id = d.database_id
-WHERE dek.encryption_state IN (2, 4);
+WHERE dek.encryption_state IN (2, 4, 5, 6);
 ```
 
 **Example**
@@ -221,13 +222,16 @@ SalesDB  2                 ENCRYPTION_IN_PROGRESS 34.7
 The TDE certificate in master DB is the key that wraps the Database Encryption Key. Without a backup of this certificate and its private key, it is impossible to restore a TDE-encrypted database to any server other than the one that created it — not even the same server after an OS reinstall. This is the single most common TDE disaster scenario.
 
 **How to spot it**
-No DMV shows certificate backup history; look for a BACKUP CERTIFICATE statement in SQL Agent job history or maintenance scripts. If there's nothing, the cert is not backed up.
+`sys.certificates.pvt_key_last_backup_date` records the last time the private key was exported; NULL means it has never been backed up. Only the last export date is kept, so also look for a BACKUP CERTIFICATE step in SQL Agent jobs or maintenance scripts to confirm backups are recurring.
 
 ```sql
--- Identify TDE certs in master (requires connection to master)
-SELECT name, certificate_id, expiry_date, pvt_key_encryption_type_desc
-FROM master.sys.certificates
-WHERE name NOT LIKE '##%';
+-- TDE protector certificates and their last private-key export (run in the server context)
+SELECT c.name, c.expiry_date, c.pvt_key_last_backup_date,
+       DB_NAME(dek.database_id) AS encrypted_database
+FROM master.sys.certificates AS c
+INNER JOIN sys.dm_database_encryption_keys AS dek
+    ON c.thumbprint = dek.encryptor_thumbprint;
+-- pvt_key_last_backup_date IS NULL -> this check fires
 ```
 
 **Example**
@@ -248,7 +252,7 @@ The TDE certificate was never exported. The backup is unrestorable.
 ### A4 — TDE certificate expired or expiring within 90 days
 
 **What it means**
-Certificates have a `NotAfter` date. An expired TDE certificate does not prevent SQL Server from *running* — the DEK is loaded at startup and the cert is only checked then. However, restoring a backup to a new server requires importing the TDE certificate. An expired certificate can be imported in some versions but causes confusion and failures. More importantly, the same certificate is often used for backup encryption where expiry is operationally enforced.
+Certificates have an expiry date (`sys.certificates.expiry_date`). SQL Server does not enforce expiry for TDE: a TDE protector that is past its expiry date still encrypts and decrypts the database. Expiry still matters for two reasons. First, the same certificate is often also used for backup encryption, and backup encryption does check the expiry date — a new encrypted backup cannot be created with an expired certificate (restores are still allowed). Second, an expired protector is a sign that the rotation process is not running, so this check fires at Warning, and at Critical only when the certificate is also a backup-encryption certificate.
 
 **How to spot it**
 ```sql
@@ -265,13 +269,13 @@ WHERE c.name NOT LIKE '##%'
 ```
 name             expiry_date    days_remaining
 ---------------- -------------- --------------
-TDE_ProductionDB 2025-08-15     22              -- Critical: expires in 22 days
+TDE_ProductionDB 2025-08-15     22              -- Warning: expires in 22 days
 ```
 
 **Fix options**
-1. Create replacement cert: `CREATE CERTIFICATE TDE_ProductionDB_2026 WITH SUBJECT = 'TDE ProductionDB replacement', EXPIRY_DATE = '2028-01-01'`
-2. Re-key the database's DEK: `ALTER DATABASE ProductionDB ENCRYPTION KEY ENCRYPTION BY SERVER CERTIFICATE TDE_ProductionDB_2026`
-3. Wait for the re-encryption scan to complete
+1. Create replacement cert in master: `USE master; CREATE CERTIFICATE TDE_ProductionDB_2026 WITH SUBJECT = 'TDE ProductionDB replacement', EXPIRY_DATE = '2028-01-01';`
+2. Re-encrypt the DEK with the new cert, running the statement in the user database (it takes no database name): `USE ProductionDB; ALTER DATABASE ENCRYPTION KEY ENCRYPTION BY SERVER CERTIFICATE TDE_ProductionDB_2026;` — after a DEK has been modified twice, take a log backup before changing it again
+3. Wait for `encryption_state` to return to 3 (state 6, protection change, while the DEK is re-protected)
 4. Keep the old certificate for 90+ days after rotation (needed to restore backups taken before the switch)
 5. Back up the new certificate (A3 fix)
 
@@ -282,7 +286,7 @@ TDE_ProductionDB 2025-08-15     22              -- Critical: expires in 22 days
 ### A5 — TDE DEK using non-AES_256 algorithm
 
 **What it means**
-The Database Encryption Key (DEK) can be created with AES_128, AES_192, AES_256, or TRIPLE_DES_3KEY. TRIPLE_DES_3KEY has been deprecated by NIST since 2023 and is prohibited by PCI-DSS v4. AES_128 and AES_192 are FIPS-approved but AES_256 is the standard recommendation for compliance frameworks.
+The Database Encryption Key (DEK) can be created with AES_128, AES_192, AES_256, or TRIPLE_DES_3KEY. All non-AES algorithms are deprecated in SQL Server since SQL Server 2016, and a TRIPLE_DES_3KEY DEK can be created only at database compatibility level 120 or lower. NIST disallows 3DES after 2023 and PCI-DSS v4 does not accept it (both Unverified against Microsoft Learn). AES_128 and AES_192 are FIPS-approved but AES_256 is the standard recommendation for compliance frameworks.
 
 **How to spot it**
 ```sql
@@ -300,7 +304,7 @@ OldPayroll AES_128         128      -- Warning: prefer AES_256 for PCI
 ```
 
 **Fix options**
-1. `ALTER DATABASE LegacyDB ENCRYPTION KEY REGENERATE WITH ALGORITHM = AES_256` — this triggers another full-database encryption scan; plan I/O impact
+1. In the user database: `USE LegacyDB; ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM = AES_256;` — this triggers another full-database encryption scan; plan I/O impact; after two DEK changes, take a log backup before the next one
 2. Monitor progress: `SELECT percent_complete FROM sys.dm_database_encryption_keys WHERE database_id = DB_ID('LegacyDB')`
 3. Note: AES_256 adds negligible performance overhead on modern CPUs with AES-NI hardware acceleration
 
@@ -333,7 +337,7 @@ TDE_AllDatabases   4               SalesDB, HRDB, FinanceDB, PayrollDB
 
 **Fix options**
 1. Issue a dedicated TDE certificate per database: `CREATE CERTIFICATE TDE_SalesDB WITH SUBJECT = 'TDE cert for SalesDB only'`
-2. Re-key each database to its own cert: `ALTER DATABASE SalesDB ENCRYPTION KEY ENCRYPTION BY SERVER CERTIFICATE TDE_SalesDB`
+2. Re-protect each database's DEK with its own cert, in that database: `USE SalesDB; ALTER DATABASE ENCRYPTION KEY ENCRYPTION BY SERVER CERTIFICATE TDE_SalesDB;`
 3. Adopt naming convention: `TDE_[DatabaseName]_[Year]` for easy lifecycle tracking
 4. Back up each new certificate individually
 
@@ -341,40 +345,41 @@ TDE_AllDatabases   4               SalesDB, HRDB, FinanceDB, PayrollDB
 
 ---
 
-### A7 — TDE enabled on master, model, or msdb
+### A7 — tempdb encrypted because a user database uses TDE
 
 **What it means**
-SQL Server automatically encrypts tempdb when any user database uses TDE (this is expected and correct). However, explicitly encrypting master, model, or msdb is unusual and can cause complications: encrypted master can complicate restore operations, DAC (Dedicated Admin Connection) during emergencies, and AG seeding operations that touch system databases.
+TDE isn't available for system databases: it can't be used to encrypt master, model, or msdb, and database encryption statements are allowed only on user databases. tempdb is the exception — SQL Server encrypts it automatically when any user database on the instance enables TDE, and it can't be encrypted directly. This check records that expected state. It is Info, not a defect, but the tempdb encryption can affect performance for unencrypted databases that share the instance.
 
 **How to spot it**
 ```sql
-SELECT d.name, d.is_encrypted
-FROM sys.databases d
-WHERE d.database_id IN (1, 2, 3)  -- master=1, tempdb=2, model=3
-  AND d.is_encrypted = 1
-  AND d.name != 'tempdb';         -- tempdb is expected
+SELECT d.database_id, d.name, d.is_encrypted
+FROM sys.databases AS d
+WHERE d.database_id = 2            -- tempdb
+   OR (d.database_id > 4 AND d.is_encrypted = 1);
+-- tempdb is_encrypted = 1 with at least one encrypted user database -> Info
 ```
 
 **Example**
 ```
-name    is_encrypted
-------- ------------
-master  1            -- Info: unusual; verify intent
+database_id  name     is_encrypted
+-----------  -------  ------------
+2            tempdb   1
+5            SalesDB  1
 ```
 
 **Fix options**
-1. Confirm whether this was intentional (some CIS benchmarks do recommend it; some DR procedures do not)
-2. If inadvertent: `ALTER DATABASE master SET ENCRYPTION OFF` — triggers a decryption scan
-3. Verify DAC and emergency restore procedures work correctly after removing TDE from master
+1. No action required; record the tempdb encryption as expected behaviour
+2. When unencrypted, tempdb-heavy workloads share the instance, account for the added tempdb I/O cost in capacity planning, or host them on a separate instance
+3. Do not try to disable encryption on tempdb or any system database — the statements are rejected
 
-**Related checks:** A8 (tempdb artifact)
+**Related checks:** A8 (tempdb encrypted with no encrypted user database)
 
 ---
 
 ### A8 — tempdb encrypted but no user database is encrypted
 
 **What it means**
-tempdb is encrypted automatically as a side-effect of TDE on user databases. If all TDE-enabled user databases have since been decrypted or dropped, tempdb remains encrypted — it does not self-disable. This adds I/O and CPU overhead to all tempdb operations (sorts, hash joins, spills, temp tables) with no data-protection benefit.
+tempdb is encrypted automatically as a side-effect of TDE on user databases. If all TDE-enabled user databases have since been decrypted or dropped, tempdb stays encrypted until the next restart (Unverified against Microsoft Learn: Learn documents only that tempdb is encrypted while any user database uses TDE). This adds I/O and CPU overhead to all tempdb operations (sorts, hash joins, spills, temp tables) with no data-protection benefit.
 
 **How to spot it**
 ```sql
@@ -452,10 +457,10 @@ An application reports: `SqlException: Operand type clash: encrypted nvarchar(20
 
 **Fix options**
 1. **Short-term**: Switch the column to DETERMINISTIC if only equality comparisons are needed and frequency leakage is acceptable
-2. **Long-term**: Configure a secure enclave (SQL 2019+ with Windows Server 2019+):
-   - `EXEC sp_configure 'column encryption enclave type', 1; RECONFIGURE`
-   - Configure VBS attestation in Windows Server
-   - Update client connection string: `Column Encryption Setting=Enabled;Enclave Attestation Url=https://[attest-server]/attest/SgxEnclave`
+2. **Long-term**: Configure a VBS secure enclave (SQL 2019+; SQL Server supports VBS enclaves only):
+   - `EXEC sp_configure 'column encryption enclave type', 1; RECONFIGURE`, then restart the SQL Server service and confirm `sys.dm_column_encryption_enclave` returns one row
+   - Configure Host Guardian Service (HGS) attestation, or use attestation protocol `None`
+   - Update client connection string, for example: `Column Encryption Setting=Enabled;Attestation Protocol=HGS;Enclave Attestation Url=http://[hgs]/Attestation`
 3. Coordinate with application team — application must use an enclave-enabled driver version
 
 **Related checks:** A9 (deterministic), A12 (enclave setup)
@@ -497,9 +502,9 @@ WHERE name = 'column encryption enclave type';
 ```
 
 **Fix options**
-1. Verify Windows Server version: VBS enclaves require Windows Server 2019 or later
-2. Enable: `EXEC sp_configure 'column encryption enclave type', 1; RECONFIGURE`
-3. Configure attestation: deploy Microsoft Azure Attestation service or a local HGS (Host Guardian Service) for on-premises
+1. Verify virtualization-based security (VBS) is enabled and running on the host (`msinfo32` → Virtualization-based security = Running); SQL Server supports VBS enclaves only
+2. Enable: `EXEC sp_configure 'column encryption enclave type', 1; RECONFIGURE`, then restart the SQL Server service (the option takes effect only after a restart); confirm `sys.dm_column_encryption_enclave` returns exactly one row
+3. Configure attestation: deploy Host Guardian Service (HGS), or use attestation protocol `None` (Microsoft Azure Attestation applies only to Intel SGX enclaves in Azure SQL Database)
 4. Update SQL Server driver on application servers to support enclaves
 5. Test with: `SELECT GETDATE()` with enclave-enabled connection to verify attestation works
 
@@ -520,7 +525,7 @@ WHERE key_store_provider_name = 'MSSQL_CERTIFICATE_STORE';
 ```
 
 **Fix options**
-1. Generate a new RSA_2048+ key in Azure Key Vault or a FIPS 140-2 Level 3 HSM
+1. Generate a new RSA_2048+ key in Azure Key Vault or an HSM (FIPS 140-2 Level 3 recommended — Unverified against Microsoft Learn)
 2. Create a new CMK in SQL Server: `CREATE COLUMN MASTER KEY [CMK_AKV] WITH (KEY_STORE_PROVIDER_NAME = 'AZURE_KEY_VAULT', KEY_PATH = 'https://[vault].vault.azure.net/keys/[key]/[version]')`
 3. Rotate CEKs to the new CMK using SSMS wizard
 4. Drop the old CMK after verifying all CEKs have been re-encrypted
@@ -614,7 +619,7 @@ WHERE create_date < DATEADD(YEAR, -2, GETDATE());
 ### A17 — Symmetric key using deprecated or broken algorithm
 
 **What it means**
-Cell-Level Encryption uses symmetric keys to encrypt individual cell values via `ENCRYPTBYKEY()`. The algorithm chosen when the key was created determines its strength. RC4 and RC2 are cryptographically broken and must be replaced immediately. DES (56-bit) is brute-forceable with commodity hardware. DESX (despite its name, actually Triple DES with a 192-bit key) and TRIPLE_DES have been deprecated by NIST since 2023.
+Cell-Level Encryption uses symmetric keys to encrypt individual cell values via `ENCRYPTBYKEY()`. The algorithm chosen when the key was created determines its strength. RC4 and RC2 are cryptographically broken and must be replaced immediately. DES (56-bit) is brute-forceable with commodity hardware. DESX (despite its name, actually Triple DES with a 192-bit key) and TRIPLE_DES are deprecated in SQL Server, and NIST disallows 3DES after 2023 (NIST date Unverified against Microsoft Learn). The documented `algorithm_desc` values are RC2, RC4, DES, Triple_DES, TRIPLE_DES_3KEY, DESX, AES_128, AES_192 and AES_256 — a key created with `ALGORITHM = RC4_128` is reported as `RC4`.
 
 **How to spot it**
 ```sql
@@ -710,7 +715,9 @@ FROM sys.key_encryptions ke
 JOIN sys.symmetric_keys sk ON ke.key_id = sk.symmetric_key_id
 WHERE ke.crypt_type_desc = 'ENCRYPTION BY PASSWORD'
   AND sk.symmetric_key_id NOT IN (
-      SELECT key_id FROM sys.key_encryptions WHERE crypt_type_desc IN ('ENCRYPTION BY CERTIFICATE', 'ENCRYPTION BY ASYMMETRIC KEY')
+      SELECT key_id FROM sys.key_encryptions
+      WHERE crypt_type_desc IN ('ENCRYPTION BY CERTIFICATE', 'ENCRYPTION BY ASYMMETRIC KEY',
+                                'ENCRYPTION BY CERTIFICATE OAEP256', 'ENCRYPTION BY ASYMMETRIC KEY OAEP256')
   )
   AND sk.name NOT LIKE '##%';
 ```
@@ -729,14 +736,16 @@ WHERE ke.crypt_type_desc = 'ENCRYPTION BY PASSWORD'
 ### A20 — Symmetric key never rotated (age over 365 days)
 
 **What it means**
-CLE symmetric keys are often created once and forgotten. A key that has never been rotated since creation has been in use for its entire lifetime, maximizing the exposure window if the key material was ever leaked (through logs, memory dumps, insecure key transport, or insider access). PCI-DSS Requirement 3.7.3 mandates key replacement at the end of their cryptoperiod — annually for active keys.
+CLE symmetric keys are often created once and forgotten. A key that has never been rotated since creation has been in use for its entire lifetime, maximizing the exposure window if the key material was ever leaked (through logs, memory dumps, insecure key transport, or insider access). PCI-DSS Requirement 3.7.3 mandates key replacement at the end of their cryptoperiod — annually for active keys (requirement number Unverified against Microsoft Learn).
+
+SQL Server does not record key rotation. `sys.symmetric_keys.modify_date` is only the date the key was last modified, so `modify_date = create_date` is a proxy for "never rotated", not proof (Unverified against Microsoft Learn); a key replaced by a new key with a new name shows up as a young key instead.
 
 **How to spot it**
 ```sql
 SELECT name, algorithm_desc, create_date, modify_date,
        DATEDIFF(DAY, create_date, GETDATE()) AS age_days
 FROM sys.symmetric_keys
-WHERE modify_date = create_date  -- never modified = never rotated
+WHERE modify_date = create_date  -- never modified: proxy for never rotated
   AND create_date < DATEADD(YEAR, -1, GETDATE())
   AND name NOT LIKE '##%';
 ```
@@ -792,7 +801,7 @@ An unencrypted backup file is a complete copy of the database that anyone with f
 SELECT database_name, backup_start_date, type AS backup_type, key_algorithm, encryptor_type
 FROM msdb.dbo.backupset
 WHERE backup_start_date > DATEADD(DAY, -30, GETDATE())
-  AND key_algorithm IS NULL  -- unencrypted
+  AND encryptor_thumbprint IS NULL  -- unencrypted (key_algorithm reads NO_Encryption)
 ORDER BY backup_start_date DESC;
 ```
 
@@ -813,9 +822,15 @@ ORDER BY backup_start_date DESC;
 The backup encryption certificate is the only thing standing between encrypted backups and permanent data loss. If the SQL Server instance is destroyed — by hardware failure, ransomware, or accidental deletion — and the certificate is not saved separately, every encrypted backup file is permanently unrestorable, regardless of how many copies exist.
 
 **How to spot it**
-Look for a SQL Agent job with `BACKUP CERTIFICATE` in its step text. If none exists, the cert is not backed up.
+Check `pvt_key_last_backup_date` on the certificate whose thumbprint appears in `msdb.dbo.backupset.encryptor_thumbprint`; NULL means the private key has never been exported. Then look for a SQL Agent job with `BACKUP CERTIFICATE` in its step text to confirm backups recur.
 
 ```sql
+-- Backup-encryption certificates whose private key was never exported
+SELECT DISTINCT c.name, c.expiry_date, c.pvt_key_last_backup_date
+FROM master.sys.certificates AS c
+INNER JOIN msdb.dbo.backupset AS bs ON bs.encryptor_thumbprint = c.thumbprint
+WHERE c.pvt_key_last_backup_date IS NULL;
+
 -- Check if backup jobs exist
 SELECT j.name, js.step_name, js.command
 FROM msdb.dbo.sysjobs j
@@ -836,7 +851,7 @@ WHERE js.command LIKE '%BACKUP CERTIFICATE%';
 ### A24 — Backup encryption using weak algorithm
 
 **What it means**
-SQL Server supports AES_128, AES_192, AES_256, and TRIPLE_DES_3KEY for backup encryption. TRIPLE_DES_3KEY is deprecated and will be non-compliant with PCI-DSS v4 and FIPS after 2023. AES_128 is acceptable but AES_256 is the current standard.
+SQL Server supports AES_128, AES_192, AES_256, and TRIPLE_DES_3KEY for backup encryption. TRIPLE_DES_3KEY is deprecated and will be non-compliant with PCI-DSS v4 and FIPS after 2023 (compliance dates Unverified against Microsoft Learn). AES_128 is acceptable but AES_256 is the current standard.
 
 **How to spot it**
 ```sql
@@ -858,7 +873,7 @@ WHERE backup_start_date > DATEADD(DAY, -30, GETDATE())
 ### A25 — Backup encryption certificate expiring within 90 days
 
 **What it means**
-The backup encryption certificate expiry does not prevent SQL Server from *running* or from *taking* new backups — but a SQL Server instance restore to new hardware requires importing the certificate first, and an expired certificate may cause import issues. More practically, if the same certificate is used for TDE and backup encryption, its expiry has broader impact.
+Backup encryption checks the certificate's expiry date: once the certificate has expired, a new backup encrypted with it is not allowed — the backup fails rather than falling back to an unencrypted backup. Restores from backups encrypted with an expired certificate are still allowed. If the same certificate is also the TDE protector, its expiry has no effect on TDE itself (TDE does not enforce expiry), but the backup jobs stop.
 
 **How to spot it**
 ```sql
@@ -883,7 +898,7 @@ WHERE c.thumbprint IN (SELECT encryptor_thumbprint FROM msdb.dbo.backupset WHERE
 ### A26 — ForceEncryption not enabled at server level
 
 **What it means**
-Without ForceEncryption = Yes, SQL Server is willing to accept unencrypted connections from clients that do not request encryption. Before ODBC 18, JDBC 12, and .NET 7, `Encrypt=False` was the default in most SQL Server drivers. This means legacy application connection strings — and any new application that did not explicitly set `Encrypt=True` — connect in plaintext. Login credentials and all query data traverse the network unencrypted.
+Without ForceEncryption = Yes, SQL Server is willing to accept unencrypted connections from clients that do not request encryption. Before ODBC Driver 18 and OLE DB Driver 19, `Encrypt=False` was the default; `Microsoft.Data.SqlClient` changed its default in 4.0 (the JDBC version is Unverified against Microsoft Learn). This means legacy application connection strings — and any new application that did not explicitly set `Encrypt=True` — connect in plaintext. Login credentials and all query data traverse the network unencrypted.
 
 **How to spot it**
 In SQL Server Configuration Manager (cannot query via T-SQL directly), check: SQL Server Network Configuration → Protocols for [instance] → Properties → Flags tab → Force Encryption.
@@ -911,7 +926,7 @@ WHERE registry_key LIKE N'%SuperSocketNetLib%'
 ### A27 — Active remote connections using no encryption
 
 **What it means**
-`sys.dm_exec_connections.encrypt_option = 'FALSE'` means the session's data is transmitted as plain text. For remote connections (non-loopback), this means credentials, query parameters, and result sets are visible on the network segment between the client and the SQL Server.
+`sys.dm_exec_connections.encrypt_option = 'FALSE'` means the session's data is transmitted as plain text. For remote connections (non-loopback), this means credentials, query parameters, and result sets are visible on the network segment between the client and the SQL Server. The column always reads FALSE for HADR mirroring endpoint connections, so filter on `protocol_type = 'TSQL'` and check AG transport encryption with `sys.database_mirroring_endpoints.is_encryption_enabled` instead.
 
 **How to spot it**
 ```sql
@@ -919,7 +934,8 @@ SELECT c.session_id, c.client_net_address, c.auth_scheme, c.encrypt_option,
        s.login_name, s.program_name
 FROM sys.dm_exec_connections c
 JOIN sys.dm_exec_sessions s ON c.session_id = s.session_id
-WHERE c.encrypt_option = 'FALSE'
+WHERE c.protocol_type = 'TSQL'
+  AND c.encrypt_option = 'FALSE'
   AND c.client_net_address NOT IN ('<local machine>', '127.0.0.1', '::1', '<named pipe>');
 ```
 
@@ -963,7 +979,7 @@ Or via SQL Server Configuration Manager: Certificates tab shows the bound certif
 `TrustServerCertificate=True` in a connection string instructs the SQL Server driver to skip all certificate chain validation. Combined with `Encrypt=True`, the connection is encrypted, but the client accepts any certificate the server presents — including a certificate from an attacker performing a MITM attack. This is the main reason self-signed certificates are dangerous in production.
 
 **How to spot it**
-Extended Events session or application connection string audit. Query active session properties:
+Application connection string audit — `TrustServerCertificate` is a client-side setting, and no server-side DMV or Extended Events field exposes it. Active session properties show only whether the session is encrypted:
 ```sql
 SELECT s.session_id, s.login_name, s.program_name, c.client_net_address, c.encrypt_option
 FROM sys.dm_exec_sessions s
@@ -985,7 +1001,7 @@ WHERE c.encrypt_option = 'TRUE';
 ### A30 — SQL Server TLS authentication certificate expiring within 90 days
 
 **What it means**
-When the certificate bound to SQL Server for TLS expires, SQL Server falls back to a self-generated certificate on restart. Clients with `TrustServerCertificate=False` (default in modern drivers) will fail to connect. This is an outage scenario.
+A certificate configured for SQL Server must be inside its validity period (the current time between Valid from and Valid to), and SQL Server does not start when a manually configured certificate fails the certificate requirements. An expired TLS certificate is therefore a service-start outage at the next restart, not a silent downgrade.
 
 **How to spot it**
 ```sql
@@ -995,7 +1011,8 @@ When the certificate bound to SQL Server for TLS expires, SQL Server falls back 
 SELECT value_data AS tls_cert_thumbprint
 FROM sys.dm_server_registry
 WHERE registry_key LIKE N'%SuperSocketNetLib%' AND value_name = N'Certificate';
--- Then: SELECT * FROM sys.certificates WHERE thumbprint = 0x[value above]
+-- Then look that thumbprint up in the Windows certificate store (Cert:\LocalMachine\My);
+-- the TLS certificate is not a sys.certificates object
 ```
 
 **Fix options**
@@ -1014,7 +1031,7 @@ WHERE registry_key LIKE N'%SuperSocketNetLib%' AND value_name = N'Certificate';
 ### A31 — Certificate private key unprotected
 
 **What it means**
-SQL Server certificate private keys are stored encrypted within the database. `ENCRYPTED_BY_PASSWORD` means only the password can decrypt them — which requires the password to be in T-SQL code or application memory. `NO_PRIVATE_KEY` means the private key was either never imported or was stripped after creation — the certificate can only verify signatures, not create them, and cannot decrypt anything.
+SQL Server certificate private keys are stored encrypted within the database. `ENCRYPTED_BY_PASSWORD` means only the password can decrypt them — which requires the password to be in T-SQL code or application memory. `NO_PRIVATE_KEY` means the private key was either never imported or was stripped after creation — the certificate can only verify signatures, not create them, and cannot decrypt anything. That is a defect only for a certificate this server must use to decrypt or sign (a TDE protector, a CLE key protector, its own endpoint certificate); a public-key-only certificate is the correct form for verifying signatures and for identifying a remote Service Broker or endpoint party (`ALTER CERTIFICATE … REMOVE PRIVATE KEY` exists for that purpose). `ENCRYPTED_BY_MASTER_KEY` and `ENCRYPTED_BY_SERVICE_MASTER_KEY` are both healthy values.
 
 **How to spot it**
 ```sql
@@ -1039,12 +1056,14 @@ Service Broker uses certificates for cross-instance authentication when Windows 
 
 **How to spot it**
 ```sql
-SELECT e.name, c.name AS cert_name, c.create_date, c.expiry_date,
-       DATEDIFF(YEAR, c.create_date, GETDATE()) AS age_years
-FROM sys.endpoints e
-JOIN sys.certificates c ON e.certificate_id = c.certificate_id
-WHERE e.type_desc = 'SERVICE_BROKER' AND e.connection_auth_desc = 'CERTIFICATE'
-  AND c.create_date < DATEADD(YEAR, -2, GETDATE());
+-- certificate_id and connection_auth_desc live on sys.service_broker_endpoints, not sys.endpoints;
+-- sys.certificates has no create date, so start_date (validity start) stands in for age
+SELECT e.name, c.name AS cert_name, c.start_date, c.expiry_date,
+       DATEDIFF(YEAR, c.start_date, GETDATE()) AS age_years
+FROM sys.service_broker_endpoints AS e
+JOIN master.sys.certificates AS c ON e.certificate_id = c.certificate_id
+WHERE e.connection_auth_desc LIKE '%CERTIFICATE%'
+  AND c.start_date < DATEADD(YEAR, -2, GETDATE());
 ```
 
 **Fix options**
@@ -1065,10 +1084,9 @@ AG endpoints use certificates for authentication when Windows auth is not used (
 ```sql
 SELECT e.name AS endpoint_name, c.name AS cert_name,
        c.expiry_date, DATEDIFF(DAY, GETDATE(), c.expiry_date) AS days_remaining
-FROM sys.endpoints e
-JOIN sys.certificates c ON e.certificate_id = c.certificate_id
-WHERE e.type_desc = 'DATABASE_MIRRORING'
-  AND e.connection_auth_desc LIKE '%CERTIFICATE%'
+FROM sys.database_mirroring_endpoints AS e   -- the AG endpoint
+JOIN master.sys.certificates AS c ON e.certificate_id = c.certificate_id
+WHERE e.connection_auth_desc LIKE '%CERTIFICATE%'
   AND c.expiry_date < DATEADD(DAY, 90, GETDATE());
 ```
 
@@ -1109,7 +1127,7 @@ WHERE p.type = 'C'
 ### A35 — Certificate signed with MD5 or SHA1
 
 **What it means**
-The certificate's signature hash algorithm determines how tamper-evident it is. MD5 hash collisions are computationally trivial (demonstrated by the Flame malware in 2012). SHA1 collisions have been demonstrated (SHAttered, 2017). Both are deprecated for certificate signing by all major CAs, browsers, and the NIST. SQL Server's `CREATE CERTIFICATE` uses SHA1 by default on older versions.
+The certificate's signature hash algorithm determines how tamper-evident it is. MD5 hash collisions are computationally trivial (demonstrated by the Flame malware in 2012). SHA1 collisions have been demonstrated (SHAttered, 2017). Both are deprecated for certificate signing by all major CAs, browsers, and the NIST. `CREATE CERTIFICATE` has no signature-algorithm option: SQL Server 2016 and earlier create self-signed certificates with SHA1, and SQL Server 2017 and later use SHA2_256.
 
 **How to spot it**
 ```sql
@@ -1117,7 +1135,7 @@ The certificate's signature hash algorithm determines how tamper-evident it is. 
 -- Verify signature algorithm via certutil or PowerShell:
 --   certutil -dump <cert.cer>  (shows "Signature Algorithm")
 --   Get-ChildItem Cert:\ | Select-Object Subject, SignatureAlgorithm
--- For SQL Server-generated certs, newer versions (2022+) default to SHA256; older default to SHA1.
+-- SQL Server-generated certs: SHA1 through SQL Server 2016, SHA2_256 from SQL Server 2017.
 SELECT name, expiry_date, pvt_key_encryption_type_desc
 FROM sys.certificates
 WHERE name NOT LIKE '##%';
@@ -1125,7 +1143,7 @@ WHERE name NOT LIKE '##%';
 
 **Fix options**
 1. Re-create the certificate using a tool that supports SHA256 (openssl, certreq, or a CA)
-2. For SQL Server-generated certs via `CREATE CERTIFICATE`: newer versions (2022+) use SHA256 by default; on older versions, create from a pre-generated file
+2. For SQL Server-generated certs via `CREATE CERTIFICATE`: SQL Server 2017 and later use SHA2_256 (the algorithm cannot be chosen); on SQL Server 2016 and earlier, create the certificate externally and import it with `CREATE CERTIFICATE … FROM FILE`
 3. Replace in all dependent uses (TDE, Service Broker, AG endpoints, backup encryption)
 
 **Related checks:** A55 (FIPS compliance)
@@ -1157,15 +1175,16 @@ WHERE name NOT LIKE '##%'
 ### A37 — No BACKUP CERTIFICATE evidence
 
 **What it means**
-This is the generalised version of A3 (TDE cert) and A23 (backup cert) — it fires for any certificate with a private key that has not been backed up. Certificate private keys in SQL Server cannot be extracted via DMVs; they must be exported using `BACKUP CERTIFICATE … WITH PRIVATE KEY`. Without this, a server loss means permanent loss of all data protected by the certificate.
+This is the generalised version of A3 (TDE cert) and A23 (backup cert) — it fires for any certificate with a private key that has not been backed up. Certificate private keys in SQL Server cannot be extracted via DMVs; they must be exported using `BACKUP CERTIFICATE … WITH PRIVATE KEY`. `sys.certificates.pvt_key_last_backup_date` records the last such export (NULL = never). Without a backup, a server loss means permanent loss of all data protected by the certificate.
 
 **How to spot it**
 ```sql
-SELECT name, pvt_key_encryption_type_desc, create_date
+SELECT name, pvt_key_encryption_type_desc, start_date, pvt_key_last_backup_date
 FROM sys.certificates
 WHERE pvt_key_encryption_type_desc != 'NO_PRIVATE_KEY'
+  AND pvt_key_last_backup_date IS NULL
   AND name NOT LIKE '##%';
--- For each: check whether BACKUP CERTIFICATE exists in SQL Agent jobs or maintenance scripts
+-- Also confirm a recurring BACKUP CERTIFICATE step exists in SQL Agent jobs or maintenance scripts
 ```
 
 **Fix options**
@@ -1203,7 +1222,7 @@ HAVING COUNT(*) > 1;
 ### A39 — Asymmetric key using RSA_512 or RSA_1024
 
 **What it means**
-RSA key security depends on the difficulty of factoring the product of two large primes. RSA_512 can be factored in hours with consumer hardware. RSA_1024 was deprecated by NIST in 2010; academic factoring records are approaching 1024-bit numbers. NIST recommends RSA_2048 as the minimum through at least 2030, RSA_3072 through 2040.
+RSA key security depends on the difficulty of factoring the product of two large primes. RSA_512 can be factored in hours with consumer hardware. RSA_1024 was deprecated by NIST in 2010; academic factoring records are approaching 1024-bit numbers. NIST recommends RSA_2048 as the minimum through at least 2030, RSA_3072 through 2040 (NIST dates Unverified against Microsoft Learn).
 
 **How to spot it**
 ```sql
@@ -1232,19 +1251,19 @@ CONTROL on a symmetric key grants the grantee the ability to: open the key (read
 ```sql
 SELECT p.name AS principal_name, dp.permission_name, dp.class_desc,
        CASE dp.class
-           WHEN 24 THEN OBJECT_NAME(dp.major_id, dp.minor_id)  -- symmetric key
+           WHEN 24 THEN (SELECT name FROM sys.symmetric_keys WHERE symmetric_key_id = dp.major_id)
            WHEN 26 THEN (SELECT name FROM sys.asymmetric_keys WHERE asymmetric_key_id = dp.major_id)
        END AS key_name
 FROM sys.database_permissions dp
 JOIN sys.database_principals p ON dp.grantee_principal_id = p.principal_id
 WHERE dp.permission_name = 'CONTROL'
-  AND dp.class IN (24, 26)  -- 24 = symmetric key, 26 = asymmetric key
+  AND dp.class IN (24, 26)  -- class_desc SYMMETRIC_KEYS (24), ASYMMETRIC_KEY (26)
   AND p.name != 'dbo';
 ```
 
 **Fix options**
 1. `REVOKE CONTROL ON SYMMETRIC KEY::[key] FROM [user]`
-2. Grant purpose-specific permissions: `GRANT REFERENCES ON COLUMN MASTER KEY::[cmk] TO [app_user]` for AE; `GRANT DECRYPT ON SYMMETRIC KEY::[key] TO [app_user]` for CLE decryption
+2. Grant purpose-specific permissions: for CLE, `GRANT REFERENCES ON SYMMETRIC KEY::[key] TO [app_user]` plus, for a caller that runs `OPEN SYMMETRIC KEY ... DECRYPTION BY CERTIFICATE` itself, CONTROL on that certificate (or on the asymmetric key; open the key inside a certificate-signed or `EXECUTE AS` wrapper procedure to avoid granting it) (symmetric keys have only ALTER, CONTROL, REFERENCES, TAKE OWNERSHIP and VIEW DEFINITION — there is no ENCRYPT or DECRYPT permission); for Always Encrypted metadata, the database permissions `VIEW ANY COLUMN MASTER KEY DEFINITION` and `VIEW ANY COLUMN ENCRYPTION KEY DEFINITION`
 3. Use stored procedures that `EXECUTE AS` a key owner so end users never need direct key permissions
 
 **Related checks:** A34 (cert login permissions)
@@ -1402,11 +1421,11 @@ Linked server connections use the SQL Server OLE DB / ODBC provider to establish
 
 **How to spot it**
 ```sql
-SELECT s.name AS linked_server_name, s.provider, s.data_source, ls.product_name
-FROM sys.servers s
-JOIN sys.linked_logins ls ON s.server_id = ls.server_id
+-- provider_string is NULL unless the caller has ALTER ANY LINKED SERVER
+SELECT s.name AS linked_server_name, s.product, s.provider, s.data_source, s.provider_string
+FROM sys.servers AS s
 WHERE s.is_linked = 1;
--- Check provider string in SSMS: Linked Servers → [server] → Properties → Provider Options
+-- Fires when provider_string lacks Encrypt=yes / Encrypt=Mandatory / Use Encryption for Data=True
 ```
 
 **Fix options**
@@ -1432,9 +1451,12 @@ Extensible Key Management (EKM) allows SQL Server to use external hardware (HSM)
 
 **How to spot it**
 ```sql
-SELECT provider_id, name, dll_path, is_enabled, provider_version
-FROM sys.cryptographic_providers;
--- is_enabled = 0 means inactive
+-- provider_version lives on sys.dm_cryptographic_provider_properties, not the catalog view
+SELECT p.provider_id, p.name, p.dll_path, p.is_enabled, p.version, pp.provider_version
+FROM sys.cryptographic_providers AS p
+LEFT JOIN sys.dm_cryptographic_provider_properties AS pp ON pp.provider_id = p.provider_id;
+-- is_enabled = 0 means inactive; neither view has a health or state column,
+-- so also check the ERRORLOG for EKM provider errors
 ```
 
 **Fix options**
@@ -1487,15 +1509,17 @@ EKM provider DLLs (HSM client libraries, AKV connector) are software components 
 
 **How to spot it**
 ```sql
-SELECT name, provider_version, sqlcrypt_version FROM sys.cryptographic_providers;
--- Compare provider_version against vendor's current release notes
+SELECT p.name, p.version, pp.provider_version, pp.sqlcrypt_version
+FROM sys.cryptographic_providers AS p
+LEFT JOIN sys.dm_cryptographic_provider_properties AS pp ON pp.provider_id = p.provider_id;
+-- Compare provider_version (or p.version) against vendor's current release notes
 ```
 
 **Fix options**
 1. Download latest vendor DLL from vendor portal
 2. Test upgrade on a non-production SQL Server (same SQL Server version) first
 3. `ALTER CRYPTOGRAPHIC PROVIDER [provider_name] FROM FILE = 'path\new_provider.dll'`
-4. Verify: `SELECT provider_version FROM sys.cryptographic_providers` shows new version
+4. Verify: `SELECT version FROM sys.cryptographic_providers` (or `provider_version` from `sys.dm_cryptographic_provider_properties`) shows the new version
 5. Follow vendor-specific upgrade guide; some EKM providers require a SQL Server restart after update
 
 **Related checks:** A49 (provider health)
@@ -1507,7 +1531,7 @@ SELECT name, provider_version, sqlcrypt_version FROM sys.cryptographic_providers
 ### A53 — Sensitivity-classified columns without encryption
 
 **What it means**
-SQL Server 2019+ provides `sys.sensitivity_classifications` to tag columns with sensitivity labels (using SQL Data Discovery & Classification). These labels document that the data is sensitive. A column labeled "Credentials" or "Financial" with no encryption layer is still readable by any user with SELECT permission — the label provides compliance documentation but not protection.
+SQL Server 2019+ provides `sys.sensitivity_classifications` to tag columns with sensitivity labels (using SQL Data Discovery & Classification). `information_type` is free text, so the IN-list below holds example values — match the organisation's own taxonomy. These labels document that the data is sensitive. A column labeled "Credentials" or "Financial" with no encryption layer is still readable by any user with SELECT permission — the label provides compliance documentation but not protection.
 
 **How to spot it**
 ```sql
@@ -1560,7 +1584,7 @@ WHERE c.column_encryption_key_id IS NULL
 ### A55 — Non-FIPS compliant algorithm in the encryption hierarchy
 
 **What it means**
-This is an umbrella finding that consolidates all algorithm-quality issues across every encryption layer. It fires when any check in the other categories (A5, A17, A24, A35, A39) would also fire for algorithm weakness. It provides a single summary for compliance auditors who need to confirm FIPS 140-2 compliance across the entire SQL Server instance.
+This is an umbrella finding that consolidates all algorithm-quality issues across every encryption layer. It fires when any check in the other categories (A5, A17, A24, A35, A39) would also fire for algorithm weakness. It provides a single summary for compliance auditors who need to confirm FIPS 140-2 compliance across the entire SQL Server instance. The "non-FIPS" grouping is repo policy: Learn classes DES, 3DES and SHA-1 as deprecated in SQL Server, not as FIPS-unapproved (Unverified against Microsoft Learn).
 
 **How to spot it**
 ```sql
@@ -1594,7 +1618,9 @@ See individual checks: A5 (TDE), A17 (CLE), A24 (backup), A35 (cert hash), A39 (
 ### A56 — No SQL Server Audit for cryptographic operations
 
 **What it means**
-Without an audit trail for key access and modification events, it is impossible to detect: key exfiltration (someone exported a cert), unauthorized decryption (a rogue proc calling DECRYPTBYKEY), certificate deletion, or failed key rotation attempts. PCI-DSS Requirement 10.2.2 requires logging all cryptographic key management operations. HIPAA 45 CFR §164.312(b) requires hardware/software/procedural mechanisms that record and examine activity.
+Without an audit trail for key access and modification events, it is impossible to detect: key exfiltration (someone exported a cert), unauthorized decryption (a rogue proc calling DECRYPTBYKEY), certificate deletion, or failed key rotation attempts. PCI-DSS Requirement 10.2.2 requires logging all cryptographic key management operations. HIPAA 45 CFR §164.312(b) requires hardware/software/procedural mechanisms that record and examine activity (requirement references Unverified against Microsoft Learn).
+
+The audit action groups that cover keys and certificates are `DATABASE_OBJECT_ACCESS_GROUP` (raised when database objects such as certificates and asymmetric keys are accessed), `DATABASE_OBJECT_CHANGE_GROUP` (CREATE, ALTER, DROP — Learn uses it to track TDE state changes) and `DATABASE_OBJECT_PERMISSION_CHANGE_GROUP` (GRANT, REVOKE, DENY). `SCHEMA_OBJECT_ACCESS_GROUP` covers object permissions used on schema objects such as tables, not keys.
 
 **How to spot it**
 ```sql
@@ -1602,7 +1628,8 @@ SELECT a.name AS audit_name, aspec.name AS spec_name, ag.audit_action_name
 FROM sys.database_audit_specification_details ag
 JOIN sys.database_audit_specifications aspec ON ag.database_specification_id = aspec.database_specification_id
 JOIN sys.server_audits a ON aspec.audit_guid = a.audit_guid
-WHERE ag.audit_action_name IN ('SCHEMA_OBJECT_ACCESS_GROUP', 'DATABASE_OBJECT_ACCESS_GROUP');
+WHERE ag.audit_action_name IN ('DATABASE_OBJECT_ACCESS_GROUP', 'DATABASE_OBJECT_CHANGE_GROUP',
+                               'DATABASE_OBJECT_PERMISSION_CHANGE_GROUP');
 -- If no rows: encryption key access is not being audited
 ```
 
@@ -1617,8 +1644,9 @@ WHERE ag.audit_action_name IN ('SCHEMA_OBJECT_ACCESS_GROUP', 'DATABASE_OBJECT_AC
    ```sql
    CREATE DATABASE AUDIT SPECIFICATION [EncryptionAudit]
    FOR SERVER AUDIT [InstanceAudit]
-   ADD (SCHEMA_OBJECT_ACCESS_GROUP),
-   ADD (DATABASE_PRINCIPAL_CHANGE_GROUP)
+   ADD (DATABASE_OBJECT_ACCESS_GROUP),
+   ADD (DATABASE_OBJECT_CHANGE_GROUP),
+   ADD (DATABASE_OBJECT_PERMISSION_CHANGE_GROUP)
    WITH (STATE = ON);
    ```
 3. For even more targeted coverage, add explicit audit actions on specific objects:
@@ -1632,7 +1660,7 @@ WHERE ag.audit_action_name IN ('SCHEMA_OBJECT_ACCESS_GROUP', 'DATABASE_OBJECT_AC
 ### A57 — TLS 1.0 / 1.1 enabled at OS level
 
 **What it means**
-SChannel (Windows Secure Channel) is the TLS implementation used by SQL Server. If TLS 1.0 or 1.1 is enabled at the Windows level, SQL Server will negotiate these protocols with clients that request them — even if ForceEncryption is enabled. TLS 1.0 has been prohibited by PCI-DSS since 2018 and is vulnerable to downgrade attacks (POODLE, BEAST). TLS 1.1 lacks protocol-level fixes for known weaknesses.
+SChannel (Windows Secure Channel) is the TLS implementation used by SQL Server. If TLS 1.0 or 1.1 is enabled at the Windows level, SQL Server will negotiate these protocols with clients that request them — even if ForceEncryption is enabled. TLS 1.0 has been prohibited by PCI-DSS since 2018 (Unverified against Microsoft Learn) and is vulnerable to downgrade attacks (POODLE, BEAST). TLS 1.1 lacks protocol-level fixes for known weaknesses.
 
 **How to spot it**
 ```sql
@@ -1642,8 +1670,8 @@ EXEC xp_regread N'HKEY_LOCAL_MACHINE',
     N'Enabled';
 -- 1 = enabled, NULL or 0 = disabled/not configured
 
--- Also check SQL Server ERRORLOG for TLS version messages
--- "The certificate [thumbprint] was successfully loaded for encryption" followed by TLS version
+-- The ERRORLOG records which certificate was loaded for encryption, not the TLS version
+-- negotiated per connection; use the registry and an external scan for protocol versions
 ```
 
 External verification: `nmap --script ssl-enum-ciphers -p 1433 <host>` — lists all TLS versions offered.
@@ -1681,15 +1709,15 @@ GPO check: `gpresult /h gpo.html` → Computer Configuration → Administrative 
 ### A59 — TLS 1.3 not enforced on SQL 2022+
 
 **What it means**
-SQL Server 2022 on Windows Server 2022+ supports TLS 1.3, which provides improved handshake performance (1-RTT vs 2-RTT for TLS 1.2), mandatory forward secrecy, and removes all legacy algorithms. If TLS 1.3 is available but not enforced, the server negotiates TLS 1.2 or lower, missing out on these protections.
+SQL Server 2022 and later support TLS 1.3 only when the client uses TDS 8.0 (`Encrypt=Strict`), and only on operating systems that support TLS 1.3 (Windows Server 2022, Windows 11). TDS 7.x connections (`Encrypt=Optional` or `Mandatory`) use TLS up to 1.2, and `Encrypt=Mandatory` fails when TLS 1.3 is the only version enabled. TLS 1.3 cuts the handshake from two round trips to one and removes RC4, RSA key exchange, SHA-1, CBC ciphers, MD5, DES and 3DES.
 
 **How to spot it**
-Check in SQL Server ERRORLOG for "TLS 1.2" as the highest negotiated protocol. Or external: `openssl s_client -tls1_3 -connect <host>:1433` — if it falls back to TLS 1.2, TLS 1.3 is not enforced.
+Check SQL Server Configuration Manager for Force Strict Encryption, and client connection strings for `Encrypt=Strict`. Or external: `openssl s_client -tls1_3 -connect <host>:1433` (OpenSSL usage Unverified against Microsoft Learn).
 
 **Fix options**
-1. Verify Windows Server 2022+ and SQL Server 2022+
-2. Ensure TLS 1.3 is enabled in SChannel: `HKLM\...\SCHANNEL\Protocols\TLS 1.3\Server\Enabled = 1`
-3. Update all client drivers to versions supporting TLS 1.3 (ODBC 18+, JDBC 12.4+, .NET 8+)
+1. Verify Windows Server 2022+ (or Windows 11) and SQL Server 2022+
+2. Make sure TLS 1.3 is not disabled in SChannel (`HKLM\...\SCHANNEL\Protocols\TLS 1.3\Server`), and keep TLS 1.2 enabled — SQL Server satellite services still need it
+3. Set Force Strict Encryption = Yes, or move clients to `Encrypt=Strict`; use drivers that support TDS 8.0 and TLS 1.3 (ODBC Driver 18, OLE DB Driver 19.2+, JDBC 11.2+, Microsoft.Data.SqlClient 5.1+)
 4. Restart SQL Server and verify negotiation
 
 **Related checks:** A57 (legacy TLS)
@@ -1705,8 +1733,15 @@ When TLS encryption cannot be immediately enforced (legacy applications, driver 
 Check Windows Firewall Connection Security Rules: `Get-NetIPsecRule | Where-Object {$_.LocalPort -eq 1433}`. If no rules exist, IPsec is not configured for SQL traffic.
 
 **Fix options**
-1. `New-NetIPsecRule -DisplayName "SQL TLS Fallback" -LocalPort 1433 -Protocol TCP -RequireEncryption -Authentication RequireAuthDomain`
-2. Test: `netsh ipsec dynamic show mmsas`
+1. Build an ESP crypto set and require IPsec on port 1433 (`New-NetIPsecRule` has no `-RequireEncryption` or `-Authentication` parameter):
+   ```powershell
+   $proposal = New-NetIPsecQuickModeCryptoProposal -Encapsulation ESP -Encryption AES256 -ESPHash SHA256
+   $cryptoSet = New-NetIPsecQuickModeCryptoSet -DisplayName 'SQL ESP AES256' -Proposal $proposal
+   New-NetIPsecRule -DisplayName 'SQL IPsec' -Protocol TCP -LocalPort 1433 `
+       -InboundSecurity Require -OutboundSecurity Require -QuickModeCryptoSet $cryptoSet.Name
+   ```
+   Learn describes a phase 1 auth set as typically Kerberos v5, certificate or pre-shared key and states no default (the default is Unverified against Microsoft Learn); pass `-Phase1AuthSet` for certificate authentication
+2. Test: `Get-NetIPsecMainModeSA` and `Get-NetIPsecQuickModeSA` list the active security associations
 3. Document as compensating control in compliance evidence
 
 **Related checks:** A26 (ForceEncryption), A27 (unencrypted connections)
@@ -1719,11 +1754,11 @@ Check Windows Firewall Connection Security Rules: `Get-NetIPsecRule | Where-Obje
 Kerberos armoring (FAST / RFC 6113) protects the Kerberos pre-authentication exchange from offline brute-force attacks. Without FAST, an attacker who captures a Kerberos AS-REQ can attempt to crack the user's password from the encrypted timestamp. This weakens the authentication layer that TLS depends on.
 
 **How to spot it**
-Check Group Policy: `Computer Configuration → Administrative Templates → System → Kerberos → Support for Kerberos armoring (FAST)`. Verify with `klist get krbtgt` showing `Armor: yes`.
+Check Group Policy on clients and the SQL Server host: `Computer Configuration → Administrative Templates → System → Kerberos → Kerberos client support for claims, compound authentication and Kerberos armoring`; on domain controllers: `System → KDC → KDC support for claims, compound authentication and Kerberos armoring`. Verify with `klist get krbtgt` showing `Armor: yes` (output text Unverified against Microsoft Learn).
 
 **Fix options**
 1. Requires domain functional level Windows Server 2012+
-2. Enable via GPO: `Support for Kerberos armoring = Enabled and require armoring`
+2. Enable via GPO: on domain controllers, `KDC support for claims, compound authentication and Kerberos armoring = Enabled (Supported)`; on clients, `Kerberos client support for claims, compound authentication and Kerberos armoring = Enabled`; to enforce, add `Fail authentication requests when Kerberos armoring is not available` (System → Kerberos) — clients that cannot armor then fail to authenticate
 3. `gpupdate /force` on all SQL Server and domain controllers
 
 **Related checks:** `/sqlspn-review` (K1–K40 for SPN/Kerberos config)
@@ -1733,7 +1768,7 @@ Check Group Policy: `Computer Configuration → Administrative Templates → Sys
 ### A62 — Named Pipes protocol enabled in production
 
 **What it means**
-Named Pipes transport is not protected by TLS (TLS applies only to TCP/IP). Data traverses SMB/CIFS, which may or may not be encrypted depending on SMB encryption configuration. Named Pipes can be accessed by any host on the same network segment with SMB access.
+Remote Named Pipes connections run over SMB/CIFS, which adds a second network listener and authentication path to secure and audit. Unless the session is TLS-encrypted (ForceEncryption or client `Encrypt=True`) or SMB encryption is on, the traffic is exposed to any host on the same network segment with SMB access.
 
 **How to spot it**
 SQL Server Configuration Manager → SQL Server Network Configuration → Protocols for [Instance] → Named Pipes = Enabled. OR check registry: `sys.dm_server_registry` for `SuperSocketNetLib\Np`.
@@ -1752,14 +1787,14 @@ SQL Server Configuration Manager → SQL Server Network Configuration → Protoc
 ### A63 — Enclave attestation URL not configured
 
 **What it means**
-When a secure enclave is enabled, the client driver must verify the enclave's identity before sending plaintext data for in-enclave computation. Without a configured attestation URL, the client cannot perform this verification, defeating the purpose of enclave attestation.
+When a secure enclave is used with attestation, the client driver must verify the enclave's identity before sending plaintext data for in-enclave computation. Without a configured attestation URL, the client cannot perform this verification, defeating the purpose of enclave attestation. SQL Server 2019+ supports VBS enclaves only, attested with Host Guardian Service (HGS) or used without attestation (protocol `None`). Microsoft Azure Attestation (MAA) and `/attest/SgxEnclave` URLs apply only to Intel SGX enclaves in Azure SQL Database DC-series, where attestation is mandatory (SGX support ends 2027-10-31). VBS enclaves in Azure SQL Database have no attestation, so protocol `None` is correct there.
 
 **How to spot it**
-Check client connection strings for `Enclave Attestation Url` parameter. Verify attestation endpoint is reachable: `Invoke-WebRequest https://<attest-server>/attest/SgxEnclave`.
+Check client connection strings for `Attestation Protocol` and `Enclave Attestation Url`. For HGS, the URL ends in `/Attestation`; `Get-HGSServer` on the HGS node shows it.
 
 **Fix options**
-1. Deploy MAA (Azure) or HGS (on-premises)
-2. Add to connection string: `Enclave Attestation Url=https://<attest-server>/attest/SgxEnclave`
+1. SQL Server: deploy HGS and register the SQL Server host (TPM or host key mode)
+2. Add to connection string, for example: `Attestation Protocol=HGS;Enclave Attestation Url=http://<hgs>/Attestation` (SGX in Azure SQL Database: `Attestation Protocol=AAS` with the MAA attest URI)
 3. Test: `SELECT GETDATE()` with enclave-enabled connection
 4. Monitor ERRORLOG for attestation failures
 
@@ -1770,17 +1805,18 @@ Check client connection strings for `Enclave Attestation Url` parameter. Verify 
 ### A64 — Always Encrypted driver version incompatible
 
 **What it means**
-Older SQL Server drivers lack support for secure enclaves, may use weaker key exchange, and lack CEK caching. They cause excessive AKV round-trips and prevent enclave computations.
+Drivers below the documented enclave minimums cannot run enclave computations, and the OLE DB driver does not support Always Encrypted at all, so an OLE DB client cannot read or write Always Encrypted columns as plaintext.
 
 **How to spot it**
 ```sql
-SELECT session_id, program_name FROM sys.dm_exec_sessions
-WHERE program_name LIKE '%ODBC%' OR program_name LIKE '%JDBC%' OR program_name LIKE '%SqlClient%';
+SELECT session_id, program_name, client_interface_name FROM sys.dm_exec_sessions
+WHERE program_name LIKE '%ODBC%' OR program_name LIKE '%JDBC%' OR program_name LIKE '%SqlClient%'
+   OR client_interface_name LIKE '%OLEDB%';
 ```
-Check driver versions: ODBC < 17.10, JDBC < 12.2, .NET SqlClient < 5.0 lack full enclave support.
+Documented enclave minimums: ODBC 17.4 (18.1 for VBS enclaves without attestation), JDBC 8.2 (12.2 without attestation), Microsoft.Data.SqlClient 4.1 for VBS enclaves without attestation. OLE DB: not supported for Always Encrypted.
 
 **Fix options**
-1. ODBC Driver 18+, JDBC 12.4+, Microsoft.Data.SqlClient 5.2+
+1. ODBC Driver 18, a current JDBC driver, or a current Microsoft.Data.SqlClient; move OLE DB applications to one of these
 2. Update connection strings with `Column Encryption Setting=Enabled`
 3. Test all AE queries after update
 
@@ -1791,16 +1827,16 @@ Check driver versions: ODBC < 17.10, JDBC < 12.2, .NET SqlClient < 5.0 lack full
 ### A65 — CEK caching disabled or misconfigured
 
 **What it means**
-Without CEK caching, the driver contacts AKV/HSM to decrypt the CEK on every new connection — adding 50-200 ms latency per connection and AKV API costs. CEK caching with a 2-hour TTL stores the decrypted CEK in the driver's memory.
+The .NET, JDBC and ODBC drivers cache decrypted CEKs in process memory by default, with a 2-hour time-to-live; the cache is per process (global to the driver), not per connection, so a new connection does not trigger a new key-store call. The check fires when an application disables the cache (TTL 0) or sets a very low TTL, or when the workload runs in short-lived processes that never reuse the cache — each of those calls the column master key store far more often, adding latency to queries on encrypted columns and key-store API costs.
 
 **How to spot it**
-Check application connection settings for CEK cache TTL. Monitor AKV API call volume per SQL Server connection count.
+Look for code that sets the CEK cache TTL. Monitor key-store (AKV) API call volume against process start rate rather than connection count.
 
 **Fix options**
-1. ODBC: `Column Encryption Key Cache Time-To-Live=7200`
-2. JDBC: `columnEncryptionKeyCacheTtl=7200`
-3. .NET: `SqlConnection.ColumnEncryptionKeyCacheTtl = TimeSpan.FromHours(2)`
-4. Verify AKV call reduction after enabling
+1. .NET: static `SqlConnection.ColumnEncryptionKeyCacheTtl` (a `TimeSpan`; 0 disables caching)
+2. JDBC: static `SQLServerConnection.setColumnEncryptionKeyCacheTtl(int, TimeUnit)` (default two hours; 0 disables)
+3. ODBC 17.1+: connection attribute `SQL_COPT_SS_CEKCACHETTL` (seconds; 0 disables) — none of these is a connection-string keyword
+4. Prefer long-lived processes for frequent short jobs; verify key-store call reduction after the change
 
 **Related checks:** A64 (driver version)
 
@@ -1819,7 +1855,7 @@ SELECT value_in_use FROM sys.configurations WHERE name = 'column encryption encl
 
 **Fix options**
 1. Audit AE columns for candidates that would benefit from enclave queries
-2. If none exist: `EXEC sp_configure 'column encryption enclave type', 0; RECONFIGURE`
+2. If none exist: `EXEC sp_configure 'column encryption enclave type', 0; RECONFIGURE`, then restart the SQL Server service (the change takes effect only after a restart)
 3. Test AE queries after disabling
 
 **Related checks:** A10 (randomized without enclave), A12 (enclave not configured)
@@ -1832,11 +1868,11 @@ SELECT value_in_use FROM sys.configurations WHERE name = 'column encryption encl
 Relaxed attestation mode means the client accepts any process claiming to be the enclave without cryptographic verification. A compromised host can intercept enclave computations and read plaintext. Only appropriate for development.
 
 **How to spot it**
-Check HGS attestation mode: `Get-HgsAttestationPolicy`. `AttestationMode = None` means relaxed. Or check if MAA/attestation URL is missing from client connection strings.
+Check client connection strings for `Attestation Protocol=None` against a SQL Server instance in production, or a missing HGS attestation URL. On the SQL Server host, `Get-HgsClientConfiguration` shows the attestation URL and `AttestationStatus`.
 
 **Fix options**
-1. Deploy HGS with TPM or host key attestation
-2. Register SQL Server with HGS: `Set-HgsServer -HgsServerName <hgs_fqdn>`
+1. Deploy HGS with TPM or host key attestation (`Initialize-HgsServer -HgsServiceName <name> -TrustTpm` on the first HGS node, or `Set-HgsServer -TrustTpm` to switch an existing HGS to TPM mode)
+2. Register the SQL Server host with HGS (TPM or host key registration on the HGS server), then on the SQL Server host: `Set-HgsClientConfiguration -AttestationServerUrl http://<hgs>/Attestation -KeyProtectionServerUrl http://localhost`; confirm `AttestationStatus = Passed`
 3. Update connection strings with proper attestation URL
 4. Verify attestation works: `SELECT GETDATE()`
 
@@ -1849,7 +1885,7 @@ Check HGS attestation mode: `Get-HgsAttestationPolicy`. `AttestationMode = None`
 ### A68 — DMK/SMK backup password lacks complexity
 
 **What it means**
-The DMK/SMK backup password is the only protection for the backed-up key file. A weak password (< 14 chars, no special chars) can be brute-forced, giving an attacker full access to the key hierarchy.
+The DMK/SMK backup password is the only protection for the backed-up key file. A weak password (< 14 chars, no special chars) can be brute-forced, giving an attacker full access to the key hierarchy. The 14-character floor is repo policy; SQL Server's own password policy for BACKUP SERVICE MASTER KEY requires at least 8 characters from three of four character sets, up to 128.
 
 **How to spot it**
 Review documented backup procedures, SQL Agent job text, or password vault entries for password complexity. No DMV query can check this.
@@ -1883,7 +1919,7 @@ Check Group Policy: `Computer Configuration → Windows Settings → Security Se
 ### A70 — No key archival or escrow procedure
 
 **What it means**
-Without a documented key escrow procedure, the organization cannot guarantee key recovery if primary custodians are unavailable. PCI-DSS 3.7.6 mandates split-knowledge and dual-control for manual key operations.
+Without a documented key escrow procedure, the organization cannot guarantee key recovery if primary custodians are unavailable. PCI-DSS 3.7.6 mandates split-knowledge and dual-control for manual key operations (requirement number Unverified against Microsoft Learn).
 
 **How to spot it**
 Review DR runbook and key management documentation. No DMV tracks this — it's a process audit.
@@ -1901,7 +1937,7 @@ Review DR runbook and key management documentation. No DMV tracks this — it's 
 ### A71 — TDE scan I/O impact never baselined
 
 **What it means**
-TDE encryption scans read and rewrite every page in the database. On large databases, this can cause days of elevated I/O. Without a pre-scan baseline, you cannot measure the impact or distinguish scan overhead from workload I/O.
+TDE encryption scans read and rewrite every page in the database. On large databases (the 50 GB threshold is a repo heuristic), this can cause long periods of elevated I/O (duration Unverified against Microsoft Learn). Without a pre-scan baseline, you cannot measure the impact or distinguish scan overhead from workload I/O.
 
 **How to spot it**
 Check if pre-TDE I/O baselines exist (PerfMon logs, `sys.dm_io_virtual_file_stats` snapshots). If TDE was enabled without a baseline, no retrospective quantification is possible.
@@ -1919,14 +1955,14 @@ Check if pre-TDE I/O baselines exist (PerfMon logs, `sys.dm_io_virtual_file_stat
 ### A72 — Full recovery model without log backup encryption
 
 **What it means**
-TDE encrypts the transaction log on disk, but transaction log backup files (`.trn`) are plaintext unless backup encryption is explicitly enabled. Anyone with access to the `.trn` files can restore them and read all transactions.
+Backups of a TDE-enabled database, log backups (`.trn`) included, already contain TDE-encrypted pages and need the TDE certificate to restore. Explicit backup encryption (`WITH ENCRYPTION`) adds a separate defense-in-depth layer: the backup file is also protected by a distinct backup certificate, so possession of the TDE certificate alone does not open it. This matters when backup files live where access controls differ from the instance's. The check is Info.
 
 **How to spot it**
 ```sql
-SELECT database_name, key_algorithm
+SELECT database_name, key_algorithm, encryptor_thumbprint
 FROM msdb.dbo.backupset
 WHERE type = 'L' AND backup_start_date > DATEADD(DAY, -7, GETDATE())
-  AND key_algorithm IS NULL;
+  AND encryptor_thumbprint IS NULL;  -- no backup-level encryption (key_algorithm = NO_Encryption)
 ```
 
 **Fix options**
@@ -1966,12 +2002,17 @@ SELECT name, is_ledger_on FROM sys.databases WHERE database_id > 4;
 Database digests prove data integrity to external auditors. Storing them only on the same server defeats the purpose — a compromised sysadmin can delete or modify digest history.
 
 **How to spot it**
-Check if `sp_generate_database_ledger_digest` is scheduled with `@digest_storage_endpoint` pointing to Azure Storage or ACL. No DMV tracks this — check SQL Agent jobs.
+`sys.database_ledger_digest_locations` lists the current and past automatic digest storage locations; no current row means automatic digest storage is off. Otherwise look for a SQL Agent job that runs `sys.sp_generate_database_ledger_digest` (it takes no parameters and returns the `latest_digest` JSON) and saves the output to trusted storage.
+
+```sql
+SELECT path, last_digest_block_id, is_current
+FROM sys.database_ledger_digest_locations;
+```
 
 **Fix options**
-1. Create Azure Storage container or ACL instance
-2. Schedule: `EXEC sp_generate_database_ledger_digest @digest_storage_endpoint = 'https://<account>.blob.core.windows.net/<container>'`
-3. Create SQL Agent job running daily
+1. Azure SQL Database / Managed Instance: enable automatic digest storage in the portal (Security → Ledger), with `Enable-AzSqlDatabaseLedgerDigestUpload`, or with `az sql db ledger-digest-uploads enable` — Azure Blob immutable storage or Azure Confidential Ledger
+2. SQL Server 2022+: automatic digest storage supports Azure Storage accounts only. Create a SAS credential named for the `https://<account>.blob.core.windows.net/sqldbledgerdigests` container, then `ALTER DATABASE SCOPED CONFIGURATION SET LEDGER_DIGEST_STORAGE_ENDPOINT = 'https://<account>.blob.core.windows.net';`
+3. Manual alternative: schedule `EXEC sys.sp_generate_database_ledger_digest;` daily and store the JSON in WORM storage you trust
 4. Test verification from external location
 
 **Related checks:** A73 (ledger enablement), A76 (verification)
@@ -2005,10 +2046,16 @@ FROM sys.database_ledger_blocks;
 Ledger verification (`sp_verify_database_ledger`) is the only way to detect tampering. If never run, tampered data may go undetected indefinitely. Regular verification by external parties is essential to the ledger security model.
 
 **How to spot it**
-Check SQL Agent jobs for `sp_verify_database_ledger` calls. If none, verification is not scheduled.
+Check SQL Agent jobs for `sp_verify_database_ledger` or `sp_verify_database_ledger_from_digest_storage` calls. If none, verification is not scheduled.
 
 **Fix options**
-1. Create SQL Agent job: `EXEC sp_verify_database_ledger FROM '<digest_storage_endpoint>'`
+1. Prerequisites: `ALLOW_SNAPSHOT_ISOLATION ON` for the database and `VIEW LEDGER CONTENT` for the job's principal. For automatic digest storage, the job step loads the locations into a variable (a subquery cannot be an EXEC argument):
+   ```sql
+   DECLARE @digest_locations NVARCHAR(MAX) =
+       (SELECT * FROM sys.database_ledger_digest_locations FOR JSON AUTO, INCLUDE_NULL_VALUES);
+   EXEC sys.sp_verify_database_ledger_from_digest_storage @digest_locations;
+   ```
+   For manually stored digests, pass the saved JSON to `EXEC sys.sp_verify_database_ledger N'<digest JSON>';`
 2. Schedule weekly or monthly
 3. Configure alerts on failure
 4. Have external auditor run verification independently
@@ -2022,7 +2069,7 @@ Check SQL Agent jobs for `sp_verify_database_ledger` calls. If none, verificatio
 ### A77 — TDE protector key vault in different region
 
 **What it means**
-A cross-region Key Vault adds latency to DEK decryption, increases risk of Key Vault unavailability during Azure region outages, and complicates network security boundaries.
+A cross-region Key Vault adds latency to DEK decryption, increases risk of Key Vault unavailability during Azure region outages, and complicates network security boundaries (these effects are Unverified against Microsoft Learn).
 
 **How to spot it**
 Azure Portal → SQL Server → Transparent Data Encryption → check Key Vault region vs SQL Server region. Or `Get-AzSqlServerTransparentDataEncryptionProtector -ServerName <srv> -ResourceGroupName <rg>`.
@@ -2043,7 +2090,7 @@ Azure Portal → SQL Server → Transparent Data Encryption → check Key Vault 
 Azure SQL's infrastructure encryption provides an additional AES-256 layer at the storage infrastructure level beneath TDE. Combined with customer-managed TDE, it provides defense-in-depth for compliance-sensitive workloads.
 
 **How to spot it**
-Azure Portal → SQL Database → Transparent Data Encryption → "Infrastructure encryption" toggle is off. Only available at database creation or service tier change.
+Azure Portal → SQL Database → Transparent Data Encryption → "Infrastructure encryption" toggle is off. Only available at database creation or service tier change. (The toggle, its tier support and the creation-time restriction are Unverified against Microsoft Learn — confirm in the portal before reporting.)
 
 **Fix options**
 1. For new databases: enable during creation
@@ -2057,13 +2104,13 @@ Azure Portal → SQL Database → Transparent Data Encryption → "Infrastructur
 ### A79 — Enclave attestation shared across tenants
 
 **What it means**
-A shared MAA/HGS attestation provider allows any registered SQL Server to attest any enclave. In multi-tenant scenarios, a compromised application can impersonate another tenant's enclave.
+A shared attestation provider allows any registered SQL Server to attest any enclave. In multi-tenant scenarios, a compromised application can impersonate another tenant's enclave. The provider is HGS for SQL Server VBS enclaves, or Microsoft Azure Attestation (MAA) for Intel SGX enclaves in Azure SQL Database DC-series (SGX support ends 2027-10-31). VBS enclaves in Azure SQL Database have no attestation, so this check does not apply to them.
 
 **How to spot it**
-Check how many SQL Servers/instances are registered with the same MAA/HGS instance. In Azure Portal → MAA → see registered providers.
+HGS: list registered hosts with `Get-HgsAttestationTpmHost` (TPM mode) or the host-key equivalent on the HGS server. MAA: check which logical servers use the same attestation provider in the Azure Portal.
 
 **Fix options**
-1. Deploy dedicated MAA/HGS per security boundary
+1. Deploy a dedicated HGS (SQL Server) or MAA provider (SGX in Azure SQL Database) per security boundary
 2. Register only servers within that boundary
 3. Update client connection strings with dedicated attestation URL
 4. Test: cross-boundary attestation should fail
@@ -2145,7 +2192,7 @@ After SQL Server restart: SSIS package execution fails with `The Data Protection
 **Fix options**
 1. Register the catalog creation password: `EXEC sp_control_dbmasterkey_password @db_name = N'SSISDB', @password = N'[catalog_password]', @action = N'add'` (run in master database context)
 2. Verify: `SELECT * FROM master.sys.master_key_passwords` — should show a row for SSISDB's family_guid
-3. If the catalog creation password is lost: the SSISDB catalog must be dropped (`SSISDB.catalog.drop_catalog`) and recreated — all packages will be lost unless backed up
+3. If the catalog creation password is lost: the SSISDB catalog must be dropped (`SSISDB.catalog.drop_catalog`) and recreated — all packages will be lost unless backed up (Unverified against Microsoft Learn)
 
 **Related checks:** A81 (non-SMK DMK), A83 (SMK restore invalidation), A84 (no auto-open path), A85 (restore), A86 (AG replicas)
 
@@ -2154,7 +2201,7 @@ After SQL Server restart: SSIS package execution fails with `The Data Protection
 ### A83 — SMK restored from foreign instance: registered passwords invalidated
 
 **What it means**
-`master.sys.master_key_passwords` stores passwords as SQL Server credentials (`sys.credentials`), which are themselves encrypted by the Service Master Key (SMK). When you restore an SMK backup from a DIFFERENT server instance (`RESTORE SERVICE MASTER KEY FROM FILE`), the current instance's SMK is replaced with the foreign one. All previously registered credentials were encrypted with the OLD instance's SMK — the new (foreign) SMK cannot decrypt them. DMK auto-open via `sys.master_key_passwords` silently fails until passwords are re-registered. Note: `ALTER SERVICE MASTER KEY REGENERATE` on the SAME instance re-encrypts all credentials automatically and does NOT invalidate registrations.
+`master.sys.master_key_passwords` stores passwords as SQL Server credentials (`sys.credentials`), which are themselves encrypted by the Service Master Key (SMK). When you restore an SMK backup from a DIFFERENT server instance (`RESTORE SERVICE MASTER KEY FROM FILE`), the current instance's SMK is replaced with the foreign one. All previously registered credentials were encrypted with the OLD instance's SMK — the new (foreign) SMK cannot decrypt them. DMK auto-open via `sys.master_key_passwords` silently fails until passwords are re-registered (this outcome is Unverified against Microsoft Learn). Note: `ALTER SERVICE MASTER KEY REGENERATE` on the SAME instance re-encrypts all credentials automatically and does NOT invalidate registrations.
 
 **How to spot it**
 ```sql
@@ -2245,7 +2292,7 @@ ORDER BY r.restore_date DESC;
 ### A86 — AG secondary with non-SMK DMK not registered on secondary replicas
 
 **What it means**
-When a database with a password-protected DMK is part of an Availability Group, each replica needs the DMK password registered in its own `sys.master_key_passwords`. AG seeding (automatic or manual) copies the database data but does NOT copy `master.sys.master_key_passwords` entries from the primary. On failover, the new primary inherits the database but not the auto-open path — SSIS, encrypted objects, and cert-protected keys all fail until the DBA registers the password on the new primary.
+When a database with a password-protected DMK is part of an Availability Group, each replica needs the DMK password registered in its own `sys.master_key_passwords`. AG seeding (automatic or manual) copies the database data but does NOT copy `master.sys.master_key_passwords` entries from the primary (Unverified against Microsoft Learn; Learn documents registering the password on every AG node). On failover, the new primary inherits the database but not the auto-open path — SSIS, encrypted objects, and cert-protected keys all fail until the DBA registers the password on the new primary.
 
 **How to spot it**
 ```sql
@@ -2337,14 +2384,14 @@ SELECT dp.name AS grantee, c.name AS certificate_name
 FROM sys.database_permissions p
 JOIN sys.certificates c ON p.major_id = c.certificate_id
 JOIN sys.database_principals dp ON p.grantee_principal_id = dp.principal_id
-WHERE p.class_desc = 'CERTIFICATE_OBJECT'
+WHERE p.class_desc = 'CERTIFICATE'   -- class 25
   AND p.permission_name = 'CONTROL'
   AND dp.name NOT IN ('dbo', 'db_owner');
 ```
 
 **Fix options**
 1. `REVOKE CONTROL ON CERTIFICATE::[cert] FROM [principal]`
-2. Grant purpose-specific permissions: `REFERENCES` for AE CMK, `EXECUTE` for signing procedures
+2. Grant purpose-specific permissions: `REFERENCES` or `VIEW DEFINITION` on the certificate where the use case is only to reference or inspect it (neither lets a principal run `OPEN SYMMETRIC KEY ... DECRYPTION BY CERTIFICATE`, which requires CONTROL on the certificate, so keep CONTROL only for principals that open keys or route opens through a signed wrapper procedure); `EXECUTE` on certificate-signed procedures (callers need no permission on the certificate itself). Always Encrypted metadata uses the database permissions `VIEW ANY COLUMN MASTER KEY DEFINITION` and `VIEW ANY COLUMN ENCRYPTION KEY DEFINITION`, not certificate permissions
 3. For TDE/backup certs: no permission grant needed — sysadmin role provides implicit access; remove all explicit grants
 
 **Related checks:** A40 (key CONTROL), A34 (cert-based login), A37 (cert backup)
@@ -2354,7 +2401,7 @@ WHERE p.class_desc = 'CERTIFICATE_OBJECT'
 ### A90 — Row-Level Security predicate referencing an Always Encrypted column
 
 **What it means**
-Always Encrypted encrypts column values client-side before they reach SQL Server. The server-side SQL engine never sees plaintext — it receives encrypted byte strings. Row-Level Security filter predicates are evaluated server-side, so any predicate comparing an AE column to a plaintext literal always produces a mismatch. The result: filter predicates return zero rows (if a blocking predicate) or allow all rows through (if a permissive SELECT filter compares ciphertext to literal). Neither is correct.
+Always Encrypted encrypts column values client-side before they reach SQL Server. The server-side SQL engine never sees plaintext — it receives encrypted byte strings. Row-Level Security filter predicates are evaluated server-side, so any predicate comparing an AE column to a plaintext literal always produces a mismatch. The result: filter predicates return zero rows (if a blocking predicate) or allow all rows through (if a permissive SELECT filter compares ciphertext to literal). Neither is correct. (Unverified against Microsoft Learn.)
 
 **How to spot it**
 ```sql
@@ -2415,7 +2462,7 @@ WHERE c.system_type_id = 165  -- varbinary (CLE result type)
 ### A92 — PCI-DSS v4: PAN stored without column-level encryption
 
 **What it means**
-PCI-DSS v4.0 Requirement 3.5.1 requires that the Primary Account Number (PAN) be rendered unreadable anywhere it is stored. TDE encrypts the database files but does NOT prevent a SQL user with SELECT permission from reading the plaintext PAN. Column-level encryption (Always Encrypted) encrypts the data before it reaches the server — even a sysadmin sees only ciphertext, satisfying the "unreadable" requirement for SQL-level access.
+PCI-DSS v4.0 Requirement 3.5.1 requires that the Primary Account Number (PAN) be rendered unreadable anywhere it is stored (requirement number Unverified against Microsoft Learn). TDE encrypts the database files but does NOT prevent a SQL user with SELECT permission from reading the plaintext PAN. Column-level encryption (Always Encrypted) encrypts the data before it reaches the server — even a sysadmin sees only ciphertext, satisfying the "unreadable" requirement for SQL-level access.
 
 **How to spot it**
 ```sql
@@ -2445,7 +2492,7 @@ WHERE (c.name LIKE '%card_number%' OR c.name LIKE '%pan%'
 ### A93 — PCI-DSS v4: No evidence of annual key rotation
 
 **What it means**
-PCI-DSS v4.0 Requirement 3.7.3 mandates that cryptographic keys used to protect cardholder data are changed "at least once a year." Keys protecting PAN columns (CLE symmetric keys) or backup encryption certificates for PCI-scope databases must have evidence of rotation. The `modify_date = create_date` pattern in `sys.symmetric_keys` means the key was created and never subsequently altered — a strong indicator it was never rotated.
+PCI-DSS v4.0 Requirement 3.7.3 mandates that cryptographic keys used to protect cardholder data are changed "at least once a year" (requirement number and wording Unverified against Microsoft Learn). Keys protecting PAN columns (CLE symmetric keys) or backup encryption certificates for PCI-scope databases must have evidence of rotation. The `modify_date = create_date` pattern in `sys.symmetric_keys` means the key was created and never subsequently altered — a proxy for "never rotated", since SQL Server records no rotation of key material (see A20).
 
 **How to spot it**
 ```sql
@@ -2488,9 +2535,9 @@ WHERE t.ledger_type = 3  -- 3 = APPEND_ONLY_LEDGER_TABLE
 ```
 
 **Fix options**
-1. Switch to updatable ledger table: `CREATE TABLE ... WITH (LEDGER = ON)` (default is updatable); supports DELETE with history audit, compatible with GDPR erasure
-2. Implement per-subject CLE keys: one symmetric key per data subject; delete the key when erasure is requested; see `howto-crypto-shredding.md`
-3. Store only pseudonymous identifiers (hashed subject IDs) in append-only ledger; keep identifying PII in a separate updatable ledger table
+1. Keep PII out of ledger tables altogether. An updatable ledger table is not a fix: DELETE moves every earlier row version into the history table, and deleting older data from that history table is not supported, so the PII is never erased
+2. Implement per-subject CLE keys: one symmetric key per data subject; store only ciphertext in the ledger and delete the key when erasure is requested; see `howto-crypto-shredding.md`
+3. Store only pseudonymous identifiers (hashed subject IDs) in the ledger; keep identifying PII in a separate, non-ledger table that supports real deletion
 4. Document the GDPR tension in the data privacy impact assessment (DPIA)
 
 **Related checks:** A73 (ledger enablement), A76 (ledger verification), A53 (sensitivity)
@@ -2523,22 +2570,23 @@ EXEC xp_readerrorlog 0, 1, N'FIPS';
 ### A96 — FIPS environment using software-only EKM provider
 
 **What it means**
-FIPS 140-2 Level 2 requires that cryptographic modules provide physical tamper evidence and resistance. Software-only EKM providers (DLLs without HSM hardware backing) meet at most Level 1 (algorithmic correctness only). For FedRAMP HIGH, CMMC, and NSS use cases, key material must reside in a FIPS 140-2 Level 2+ validated hardware security module.
+FIPS 140-2 Level 2 requires that cryptographic modules provide physical tamper evidence and resistance. Software-only EKM providers (DLLs without HSM hardware backing) meet at most Level 1 (algorithmic correctness only) (Unverified against Microsoft Learn). For FedRAMP HIGH, CMMC, and NSS use cases, key material must reside in a FIPS 140-2 Level 2+ validated hardware security module.
 
 **How to spot it**
 ```sql
 -- Identify EKM providers and assess if they are HSM-backed
-SELECT provider_id, name, dll_path, is_enabled, provider_version
-FROM sys.cryptographic_providers;
+SELECT p.provider_id, p.name, p.dll_path, p.is_enabled, p.version, pp.friendly_name
+FROM sys.cryptographic_providers AS p
+LEFT JOIN sys.dm_cryptographic_provider_properties AS pp ON pp.provider_id = p.provider_id;
 -- Manually cross-reference DLL name/path against NIST CMVP list:
 -- https://csrc.nist.gov/projects/cryptographic-module-validation-program
 ```
 
 **Fix options**
-1. Replace with a validated HSM provider: nCipher nShield, Thales Luna/SafeNet, Entrust nShield, IBM 4769 CCID, AWS CloudHSM, Azure Dedicated HSM
+1. Replace with a validated HSM provider: nCipher nShield, Thales Luna/SafeNet, Entrust nShield, IBM 4769 CCID, AWS CloudHSM, Azure Dedicated HSM (vendor validation levels Unverified against Microsoft Learn — check each module's certificate)
 2. Verify HSM FIPS 140-2 Level 2 certificate at csrc.nist.gov/projects/cryptographic-module-validation-program
 3. Follow HSM vendor migration guide to move existing keys to HSM; update EKM provider DLL
-4. For Azure: use Azure Dedicated HSM (HSM validated to FIPS 140-2 Level 3) instead of shared Azure Key Vault (Level 1)
+4. For Azure: Learn documents Azure Key Vault at FIPS 140-2 Level 2 and Azure Key Vault Managed HSM at Level 3 for TDE keys; choose Managed HSM where Level 3 is required
 
 **Related checks:** A49 (EKM provider health), A52 (EKM version), A95 (FIPS mode)
 
@@ -2547,7 +2595,7 @@ FROM sys.cryptographic_providers;
 ### A97 — No documented key custodian or key management policy
 
 **What it means**
-PCI-DSS v4.0 Requirement 3.7.6 requires that manual cleartext cryptographic keys use split-knowledge and dual-control procedures (two custodians each knowing half the key). NY DFS 23 NYCRR 500 §500.15 requires documented cryptographic controls. CMMC SC.3.191 requires a key management procedure. The absence of SQL Agent jobs named for key maintenance, an active SQL Server Audit, or any data classification suggests the organisation lacks documented cryptographic governance.
+PCI-DSS v4.0 Requirement 3.7.6 requires that manual cleartext cryptographic keys use split-knowledge and dual-control procedures (two custodians each knowing half the key). NY DFS 23 NYCRR 500 §500.15 requires documented cryptographic controls. CMMC SC.3.191 requires a key management procedure (requirement references Unverified against Microsoft Learn). The absence of SQL Agent jobs named for key maintenance, an active SQL Server Audit, or any data classification suggests the organisation lacks documented cryptographic governance.
 
 **How to spot it**
 ```sql
@@ -2572,7 +2620,7 @@ SELECT name, status_desc FROM sys.server_audits WHERE status_desc = 'STARTED';
 ### A98 — HIPAA: PHI columns without encryption and no SELECT audit trail
 
 **What it means**
-HIPAA 45 CFR §164.312(a)(2)(iv) addresses encryption of ePHI as an addressable safeguard (must implement unless documented otherwise with an equivalent alternative). §164.312(b) requires audit controls to record and examine activity on systems containing ePHI. Unencrypted PHI columns without any SELECT audit fail both safeguards simultaneously — there is neither technical protection nor visibility into who accessed the data.
+HIPAA 45 CFR §164.312(a)(2)(iv) addresses encryption of ePHI as an addressable safeguard (must implement unless documented otherwise with an equivalent alternative). §164.312(b) requires audit controls to record and examine activity on systems containing ePHI. (HIPAA section references Unverified against Microsoft Learn.) Unencrypted PHI columns without any SELECT audit fail both safeguards simultaneously — there is neither technical protection nor visibility into who accessed the data.
 
 **How to spot it**
 ```sql
@@ -2662,8 +2710,8 @@ az keyvault show --name [vault-name] --query "properties.{softDelete:enableSoftD
 ```
 
 **Fix options**
-1. `az keyvault update --name [vault] --enable-soft-delete true --enable-purge-protection true`
-2. Set minimum retention: `az keyvault update --retention-days 90` (90 days minimum for compliance)
+1. `az keyvault update --name [vault] --enable-purge-protection true` — purge protection is irreversible once enabled, and Azure SQL BYOK requires both soft-delete and purge protection
+2. Soft-delete is on by default for new vaults and cannot be disabled once on, so `softDelete: false` appears only on legacy vaults; enable it there in the portal (Properties) or as the Key Vault recovery article describes (the `az keyvault update` reference no longer lists an `--enable-soft-delete` parameter; Unverified against Microsoft Learn). The retention period (7 to 90 days, default 90) can be set only when the vault is created
 3. Enable Azure Policy: "Azure Key Vault should have soft delete enabled" and "Azure Key Vault should have purge protection enabled" at subscription scope
 4. Verify via Azure Portal: Key Vault → Properties → Soft-delete and Purge protection
 
@@ -2683,7 +2731,7 @@ SELECT bs.database_name, MAX(rh.restore_date) AS last_restore,
        DATEDIFF(DAY, MAX(rh.restore_date), GETDATE()) AS days_since_restore
 FROM msdb.dbo.backupset bs
 JOIN msdb.dbo.restorehistory rh ON rh.backup_set_id = bs.backup_set_id
-WHERE bs.key_algorithm IS NOT NULL  -- encrypted backups only
+WHERE bs.encryptor_thumbprint IS NOT NULL  -- encrypted backups only (key_algorithm is NO_Encryption otherwise)
 GROUP BY bs.database_name
 HAVING MAX(rh.restore_date) < DATEADD(YEAR, -1, GETDATE())
     OR MAX(rh.restore_date) IS NULL;
@@ -2743,7 +2791,7 @@ LEFT JOIN sys.certificates c ON c.pvt_key_encryption_type_desc != 'NO_PRIVATE_KE
 **Fix options**
 1. Include all AG listener DNS names in the TLS certificate SAN when requesting from CA
 2. If the current cert is missing the listener SAN: renew the cert with the listener name added; rebind in SQL Server Configuration Manager; restart
-3. Test: `openssl s_client -connect aglistener.domain.com:1433 -starttls mssql 2>&1 | grep -E "subject|SAN|verify"`
+3. Test: `openssl s_client -connect aglistener.domain.com:1433 -starttls mssql 2>&1 | grep -E "subject|SAN|verify"` (OpenSSL option Unverified against Microsoft Learn; alternatively connect through the listener with `Encrypt=Strict` or `TrustServerCertificate=False` and confirm validation succeeds)
 4. Alternative: configure a dedicated listener certificate in SQL Server Configuration Manager (separate from the instance cert)
 
 **Related checks:** A28 (self-signed cert), A30 (cert expiry), A33 (AG endpoint cert), A26 (ForceEncryption)
@@ -2807,12 +2855,12 @@ Service Broker uses certificates to authenticate inter-instance communication. T
 **How to spot it**
 ```sql
 -- Find Service Broker endpoints using certificate auth
+-- (certificate_id and connection_auth_desc are on sys.service_broker_endpoints, not sys.endpoints)
 SELECT e.name, e.type_desc, e.connection_auth_desc, c.name AS cert_name,
        c.thumbprint, c.subject
-FROM sys.endpoints e
-JOIN sys.certificates c ON e.certificate_id = c.certificate_id
-WHERE e.type_desc = 'SERVICE_BROKER'
-  AND e.connection_auth_desc LIKE '%CERTIFICATE%';
+FROM sys.service_broker_endpoints AS e
+JOIN master.sys.certificates AS c ON e.certificate_id = c.certificate_id
+WHERE e.connection_auth_desc LIKE '%CERTIFICATE%';
 
 -- Check if cert public key is imported in target databases
 -- (Run this query in each target database that receives messages)
@@ -2835,7 +2883,7 @@ WHERE pvt_key_encryption_type_desc = 'NO_PRIVATE_KEY';
 ### A108 — ENCRYPTBYPASSPHRASE with weak or visible passphrase
 
 **What it means**
-`ENCRYPTBYPASSPHRASE` uses PBKDF1 — Password-Based Key Derivation Function 1 — to derive an encryption key from the passphrase. PBKDF1 uses only 1 iteration of SHA-1 (no bcrypt-style cost factor), making it GPU-acceleratable for brute-force. A passphrase of 12 characters can be cracked in minutes with modern hardware. The passphrase also appears verbatim in T-SQL source code, plan cache, and SQL Agent job step history.
+`ENCRYPTBYPASSPHRASE` uses PBKDF1 — Password-Based Key Derivation Function 1 — to derive an encryption key from the passphrase. PBKDF1 uses only 1 iteration of SHA-1 (no bcrypt-style cost factor), making it GPU-acceleratable for brute-force. A passphrase of 12 characters can be cracked in minutes with modern hardware. (The KDF details and cracking time are Unverified against Microsoft Learn, which documents only the algorithm: 3DES-128 before SQL Server 2017, AES-256 from 2017.) The passphrase also appears verbatim in T-SQL source code, plan cache, and SQL Agent job step history.
 
 **How to spot it**
 ```sql
@@ -2887,23 +2935,20 @@ WHERE definition LIKE '%HASHBYTES(''MD2''%'
 ### A110 — Database Mail SMTP without modern authentication
 
 **What it means**
-Database Mail uses SMTP to send email notifications. If configured with username/password authentication (not Windows authentication), the SMTP credentials are stored in `msdb.dbo.sysmail_account`, encrypted only by the instance SMK — visible to any sysadmin via `SELECT` on MSDB. Without TLS (`enable_ssl = 0`), SMTP credentials are also transmitted in cleartext over the network during authentication.
+Database Mail uses SMTP to send email notifications and supports three SMTP authentication methods: Windows Authentication (the Database Engine service account), Basic (a stored user name and password), and Anonymous. With Basic authentication the SMTP password is stored in msdb and any sysadmin can manage it. Without TLS (`enable_ssl = 0`), SMTP credentials and message content are also transmitted in cleartext over the network.
 
 **How to spot it**
+The base-table columns of `msdb.dbo.sysmail_account` and `sysmail_server` are not documented; use the documented procedure, whose result set includes `username`, `use_default_credentials` and `enable_ssl`:
 ```sql
-SELECT a.name AS account_name, a.email_address, s.servername,
-       s.port, s.enable_ssl, s.use_default_credentials,
-       CASE WHEN s.credential_id IS NOT NULL THEN 'Password-based auth'
-            ELSE 'No auth' END AS auth_type
-FROM msdb.dbo.sysmail_account a
-JOIN msdb.dbo.sysmail_server s ON a.account_id = s.account_id
-WHERE s.enable_ssl = 0 OR s.use_default_credentials = 0;
+EXEC msdb.dbo.sysmail_help_account_sp;
+-- Fires for any account with enable_ssl = 0,
+-- or with use_default_credentials = 0 and a non-NULL username (Basic authentication)
 ```
 
 **Fix options**
 1. Enable TLS: `EXEC msdb.dbo.sysmail_update_account_sp @account_name = 'DBMail', @enable_ssl = 1`
 2. Use Windows Authentication for SMTP relay (`use_default_credentials = 1`): avoids stored passwords entirely
-3. SQL Server 2022 CU14+: configure OAuth2/modern auth app token via Azure AD for Office 365 SMTP
+3. Or relay through an internal SMTP server that accepts anonymous, IP-restricted submissions; Basic authentication is disabled for Exchange Online
 4. If SMTP credentials cannot be avoided: ensure `enable_ssl = 1` and rotate the password regularly (A103)
 
 **Related checks:** A103 (credential rotation), A47 (SMK backup), A19 (password-only protection pattern)
@@ -2946,7 +2991,7 @@ Azure SQL Managed Instance can use BYOK TDE — the TDE protector is an asymmetr
 ```sql
 -- On the Managed Instance: check ERRORLOG for TDE protector access errors
 EXEC xp_readerrorlog 0, 1, N'TDE Protector';
-EXEC xp_readerrorlog 0, 1, N'33111';  -- "Cannot find server certificate with thumbprint"
+EXEC xp_readerrorlog 0, 1, N'33111';  -- "Cannot find server certificate with thumbprint" (mapping to MI TDE protector access Unverified against Microsoft Learn)
 -- Azure Portal: Managed Instance → Transparent Data Encryption → shows "Key not accessible" status
 ```
 

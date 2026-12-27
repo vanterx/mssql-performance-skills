@@ -37,13 +37,13 @@ database_id  db_name     encryption_state  encryption_state_desc  percent_comple
 name                        certificate_id  principal_id  pvt_key_encryption_type_desc  issuer_name                 subject                     expiry_date             thumbprint   start_date
 --------------------------  --------------  ------------  ----------------------------  --------------------------  --------------------------  ----------------------  -----------  ----------------------
 TDECert_SalesDB             1               1             ENCRYPTED_BY_MASTER_KEY       CN=TDECert_SalesDB          CN=TDECert_SalesDB          2025-03-15 00:00:00     0x3A7B...    2022-03-15 00:00:00
-BackupEncryptCert           2               1             ENCRYPTED_BY_MASTER_KEY       CN=BackupEncryptCert        CN=BackupEncryptCert        2025-08-01 00:00:00     0xF9C2...    2023-08-01 00:00:00
+BackupEncryptCert           2               1             ENCRYPTED_BY_MASTER_KEY       CN=BackupEncryptCert        CN=BackupEncryptCert        2026-07-15 00:00:00     0xF9C2...    2023-08-01 00:00:00
 ServiceBrokerCert           3               1             ENCRYPTED_BY_MASTER_KEY       CN=ServiceBrokerCert        CN=ServiceBrokerCert        2023-01-01 00:00:00     0xAB44...    2021-01-01 00:00:00
 AGEndpointCert              4               1             ENCRYPTED_BY_PASSWORD         CN=AGEndpointCert           CN=AGEndpointCert           2027-06-01 00:00:00     0xDE88...    2025-06-01 00:00:00
 ##MS_AgentSigningCertificate#  5            1             ENCRYPTED_BY_MASTER_KEY       CN=##MS_Agent...            CN=##MS_Agent...            2099-01-01 00:00:00     0x1122...    2019-01-01 00:00:00
 ```
 
-*Note: Today's date is 2026-06-06. TDECert_SalesDB expired 2025-03-15 (15 months ago). BackupEncryptCert expires 2025-08-01 (already expired 10 months ago). ServiceBrokerCert expired 2023-01-01 (3.5 years ago).*
+*Note: Today's date is 2026-06-06. TDECert_SalesDB expired 2025-03-15 (15 months ago). BackupEncryptCert expires 2026-07-15 (39 days from now). An expired certificate cannot encrypt new backups, so the SalesDB backup jobs will start failing on that date. ServiceBrokerCert expired 2023-01-01 (3.5 years ago).*
 
 ---
 
@@ -56,7 +56,7 @@ name                            symmetric_key_id  algorithm_desc    key_length  
 ------------------------------  ----------------  ----------------  ----------  ----------------------  ----------------------  -------
 ##MS_DatabaseMasterKey##        101               AES_256           256         2022-03-10 10:00:00     2022-03-10 10:00:00     0
 CreditCardKey                   102               TRIPLE_DES_3KEY   192         2019-06-12 14:30:00     2019-06-12 14:30:00     0
-SessionTokenKey                 103               RC4_128           128         2018-01-05 09:00:00     2018-01-05 09:00:00     0
+SessionTokenKey                 103               RC4               128         2018-01-05 09:00:00     2018-01-05 09:00:00     0
 ```
 
 ### HRPayroll
@@ -127,22 +127,22 @@ database_name  backup_start_date        backup_type  key_algorithm  encryptor_th
 SalesDB        2026-06-05 02:00:00      D            AES_256        0xF9C2...
 SalesDB        2026-06-04 02:00:00      D            AES_256        0xF9C2...
 SalesDB        2026-06-03 02:00:00      L            AES_256        0xF9C2...
-HRPayroll      2026-06-05 02:15:00      D            NULL           NULL
-HRPayroll      2026-06-04 02:15:00      D            NULL           NULL
-HRPayroll      2026-06-03 02:15:00      L            NULL           NULL
-ArchiveDB      2026-06-05 02:30:00      D            NULL           NULL
-ArchiveDB      2026-06-01 02:30:00      D            NULL           NULL
+HRPayroll      2026-06-05 02:15:00      D            NO_Encryption  NULL
+HRPayroll      2026-06-04 02:15:00      D            NO_Encryption  NULL
+HRPayroll      2026-06-03 02:15:00      L            NO_Encryption  NULL
+ArchiveDB      2026-06-05 02:30:00      D            NO_Encryption  NULL
+ArchiveDB      2026-06-01 02:30:00      D            NO_Encryption  NULL
 ```
 
-*HRPayroll and ArchiveDB backups are unencrypted (`key_algorithm IS NULL`).*
-*SalesDB backups use certificate `BackupEncryptCert` (0xF9C2...) — which has already expired (2025-08-01).*
+*HRPayroll and ArchiveDB backups are unencrypted (`key_algorithm = NO_Encryption`, `encryptor_thumbprint IS NULL`).*
+*SalesDB backups use certificate `BackupEncryptCert` (0xF9C2...) — which expires on 2026-07-15.*
 
 ---
 
 ## 10. sys.dm_exec_connections — Remote connections
 
 ```
-session_id  client_net_address    encrypt_option  auth_scheme  protocol_type
+session_id  client_net_address    encrypt_option  auth_scheme  net_transport
 ----------  --------------------  --------------  -----------  -------------
 51          192.168.1.101         FALSE           SQL          TCP
 52          192.168.1.205         TRUE            WINDOWS      TCP
@@ -151,7 +151,7 @@ session_id  client_net_address    encrypt_option  auth_scheme  protocol_type
 55          192.168.1.101         FALSE           SQL          TCP
 ```
 
-*Sessions 51, 53, 55 are remote connections with `encrypt_option = FALSE` — data travels unencrypted.*
+*All five rows have `protocol_type = TSQL`. Sessions 51, 53, 55 are remote connections with `encrypt_option = FALSE` — data travels unencrypted.*
 
 ---
 
