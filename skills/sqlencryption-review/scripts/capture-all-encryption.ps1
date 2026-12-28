@@ -121,7 +121,7 @@ SELECT
     cek.create_date,
     cekv.column_master_key_id,
     cmk.name                        AS cmk_name,
-    cekv.create_date                AS version_created
+    cmk.create_date                 AS cmk_create_date
 FROM sys.column_encryption_keys cek
 JOIN sys.column_encryption_key_values cekv ON cek.column_encryption_key_id = cekv.column_encryption_key_id
 JOIN sys.column_master_keys cmk ON cekv.column_master_key_id = cmk.column_master_key_id;

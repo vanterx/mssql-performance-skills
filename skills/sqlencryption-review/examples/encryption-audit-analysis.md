@@ -9,17 +9,17 @@ This is the expected `/sqlencryption-review` analysis of the input in `encryptio
 | Layer | Status | Detail |
 |-------|--------|--------|
 | TDE (at-rest DB) | Partial | SalesDB encrypted; HRPayroll and ArchiveDB unencrypted |
-| TDE Certificate | Critical | TDECert_SalesDB expired 15 months ago; BackupEncryptCert expired 10 months ago |
+| TDE Certificate | Warning | TDECert_SalesDB expired 15 months ago (TDE does not enforce expiry); BackupEncryptCert expires in 39 days |
 | Always Encrypted | Not deployed | 8 sensitive-pattern columns (card numbers, SSN, salary, DOB, tax ID) unprotected |
-| Cell-Level Encryption | Broken | TRIPLE_DES_3KEY on CreditCardKey; RC4_128 on SessionTokenKey (cryptographically broken) |
-| Backup Encryption | Partial | SalesDB backups encrypted but with expired cert; HRPayroll and ArchiveDB unencrypted |
+| Cell-Level Encryption | Broken | TRIPLE_DES_3KEY on CreditCardKey; RC4 on SessionTokenKey (cryptographically broken) |
+| Backup Encryption | Partial | SalesDB backups encrypted with a cert that expires in 39 days (new encrypted backups fail after that); HRPayroll and ArchiveDB unencrypted |
 | Transport (TLS) | Warning | Remote sessions 51/53/55 in plaintext; self-signed TLS certificate on server |
 | Certificates | Critical | ServiceBrokerCert expired 3.5 years ago; AGEndpointCert private key protected by password only |
 | Key Hierarchy (DMK) | Warning | HRPayroll and ArchiveDB DMKs not encrypted by SMK; no certificate/master key backup job |
 | EKM / AKV | N/A | No EKM providers configured |
 | Compliance | Critical | No sensitivity classifications; no SQL Server Audit; FIPS violations (RC4, 3DES) |
 
-**Total findings: 18 checks triggered** (3 Critical, 9 Warning, 6 Info)
+**Total findings: 23 checks triggered** (8 Critical, 12 Warning, 3 Info)
 
 ---
 
@@ -29,14 +29,14 @@ This is the expected `/sqlencryption-review` analysis of the input in `encryptio
 |----|----------|----------|---------|
 | A1 | Warning | TDE | HRPayroll (HR/payroll data) and ArchiveDB not encrypted at rest |
 | A3 | Critical | TDE | No SQL Agent job for certificate backup — TDECert_SalesDB and BackupEncryptCert have no documented backup |
-| A4 | Critical | TDE | TDECert_SalesDB expired 2025-03-15 (15 months overdue) — SalesDB restores from old backups at risk |
-| A8 | Warning | TDE | tempdb encrypted but HRPayroll/ArchiveDB lack TDE — residual overhead without full protection |
+| A4 | Warning | TDE | TDECert_SalesDB expired 2025-03-15 (15 months overdue) — TDE does not enforce expiry, so SalesDB still opens, but the rotation process is not running; not Critical because it is not also the backup-encryption certificate |
+| A7 | Info | TDE | tempdb encrypted (expected: SalesDB uses TDE) — adds tempdb I/O cost for the unencrypted HRPayroll and ArchiveDB workloads |
 | A14 | Warning | Always Encrypted | 8 sensitive-pattern columns (CreditCardNumber, CVV, SSN, Salary, DOB, TaxID, BankAccountNumber) have no Always Encrypted |
-| A17 | Critical | CLE | SalesDB: CreditCardKey uses TRIPLE_DES_3KEY (deprecated); SessionTokenKey uses RC4_128 (cryptographically broken — remove immediately) |
+| A17 | Critical | CLE | SalesDB: CreditCardKey uses TRIPLE_DES_3KEY (deprecated); SessionTokenKey uses RC4 (cryptographically broken — remove immediately) |
 | A18 | Warning | CLE | RC4 key SessionTokenKey is likely left open — no CLOSE evidence; any session can decrypt data |
 | A22 | Critical | Backup | HRPayroll and ArchiveDB backups unencrypted — stolen backup = full data exposure |
-| A23 | Critical | Backup | SalesDB backup cert (BackupEncryptCert) not backed up; cert expired 2025-08-01 — future restores may fail |
-| A25 | Critical | Backup | BackupEncryptCert expired 2025-08-01 — 10 months ago; new backups may silently fall back to unencrypted depending on backup job configuration |
+| A23 | Critical | Backup | SalesDB backup cert (BackupEncryptCert) not backed up — no certificate backup job; losing the instance makes every encrypted SalesDB backup unrestorable |
+| A25 | Warning | Backup | BackupEncryptCert expires 2026-07-15 — 39 days away; once expired, new encrypted SalesDB backups fail (restores of existing backups still work) |
 | A26 | Warning | Transport | ForceEncryption not enabled — sessions 51, 53, 55 connecting without TLS from remote IPs |
 | A27 | Warning | Transport | 3 active remote sessions (51, 53, 55) using `encrypt_option = FALSE` — credentials and query data in cleartext on the wire |
 | A28 | Info | Transport | Self-signed TLS certificate in use — clients must trust it explicitly; MITM vector in production |
@@ -48,7 +48,7 @@ This is the expected `/sqlencryption-review` analysis of the input in `encryptio
 | A47 | Critical | Key Hierarchy | No BACKUP SERVICE MASTER KEY job — SMK loss during OS migration = permanent loss of all server-level secrets |
 | A53 | Warning | Compliance | No sensitivity classifications applied — data classification is absent; no data governance baseline |
 | A54 | Warning | Compliance | 8 sensitive-pattern columns identified without any encryption layer or classification |
-| A55 | Critical | Compliance | FIPS violations: RC4_128 (broken) on SessionTokenKey; TRIPLE_DES_3KEY (deprecated) on CreditCardKey; TDECert_SalesDB using SHA1 signature |
+| A55 | Critical | Compliance | FIPS violations: RC4 (broken) on SessionTokenKey; TRIPLE_DES_3KEY (deprecated) on CreditCardKey; TDECert_SalesDB using SHA1 signature |
 | A56 | Info | Compliance | No SQL Server Audit configured — key access, cert operations, and decryption events are unlogged |
 
 ---
@@ -57,15 +57,15 @@ This is the expected `/sqlencryption-review` analysis of the input in `encryptio
 
 ### Root Cause 1: Stale Key Lifecycle Management
 
-The instance has accumulated 7+ years of encryption artifacts with no documented rotation or expiry management. TDECert_SalesDB (3-year-old cert, expired 15 months ago), BackupEncryptCert (expired 10 months ago), and ServiceBrokerCert (expired 3.5 years ago) all indicate that certificate expiry monitoring was never implemented. The absence of SQL Agent jobs for `BACKUP CERTIFICATE` and `BACKUP MASTER KEY` means this state could persist indefinitely without detection. The CLE keys (TRIPLE_DES_3KEY from 2019, RC4_128 from 2018) were created when these algorithms were already known to be weak — they were never rotated.
+The instance has accumulated 7+ years of encryption artifacts with no documented rotation or expiry management. TDECert_SalesDB (3-year-old cert, expired 15 months ago), BackupEncryptCert (expires in 39 days, with no replacement in place), and ServiceBrokerCert (expired 3.5 years ago) all indicate that certificate expiry monitoring was never implemented. The absence of SQL Agent jobs for `BACKUP CERTIFICATE` and `BACKUP MASTER KEY` means this state could persist indefinitely without detection. The CLE keys (TRIPLE_DES_3KEY from 2019, RC4 from 2018) were created when these algorithms were already known to be weak — they were never rotated.
 
-**Evidence chain:** master.sys.certificates (expired certs) → msdb.dbo.backupset (encrypted SalesDB backups using expired cert) → sys.dm_database_encryption_keys (TDE DEK bound to expired cert) → SQL Agent history (no backup jobs for keys/certs)
+**Evidence chain:** master.sys.certificates (expired certs) → msdb.dbo.backupset (encrypted SalesDB backups using a cert 39 days from expiry) → sys.dm_database_encryption_keys (TDE DEK bound to expired cert) → SQL Agent history (no backup jobs for keys/certs)
 
 ### Root Cause 2: Incomplete Encryption Coverage of High-Value Databases
 
 HRPayroll is the most sensitive database (contains salary, SSN, tax ID, bank account data) but has no TDE, its backups are unencrypted, its SalaryKey is protected by password only, and its DMK requires manual opening. The encryption work was applied to SalesDB (likely the first database to handle card data) but never extended to HRPayroll. ArchiveDB similarly has no TDE.
 
-**Evidence chain:** sys.databases (HRPayroll is_encrypted = 0) → sys.columns (salary, DOB, TaxID, BankAccountNumber — all NULL column_encryption_key_id) → msdb.dbo.backupset (HRPayroll backups: key_algorithm NULL) → sys.key_encryptions (SalaryKey protected by password only)
+**Evidence chain:** sys.databases (HRPayroll is_encrypted = 0) → sys.columns (salary, DOB, TaxID, BankAccountNumber — all NULL column_encryption_key_id) → msdb.dbo.backupset (HRPayroll backups: key_algorithm NO_Encryption, encryptor_thumbprint NULL) → sys.key_encryptions (SalaryKey protected by password only)
 
 ### Root Cause 3: Broken Transport Encryption Configuration
 
@@ -79,9 +79,9 @@ ForceEncryption is disabled and the server is using a self-signed TLS certificat
 
 ### Immediate Priority (Critical — do today)
 
-**1. Rotate TDECert_SalesDB (A4)**
+**1. Rotate TDECert_SalesDB (A4 — Warning, done first because the new certificate protects the replacement CLE key in step 3)**
 ```sql
--- On master database
+USE master;
 CREATE CERTIFICATE TDECert_SalesDB_2026
 WITH SUBJECT = 'TDE Certificate for SalesDB — 2026',
 EXPIRY_DATE = '20280606';
@@ -121,8 +121,8 @@ WITH ALGORITHM = AES_256
 ENCRYPTION BY CERTIFICATE TDECert_SalesDB_2026;
 
 -- 2. Re-encrypt existing data (in a transaction with batching)
--- OPEN SYMMETRIC KEY CreditCardKey WITH CERTIFICATE TDECert_SalesDB; 
--- OPEN SYMMETRIC KEY CreditCardKey_2026 WITH CERTIFICATE TDECert_SalesDB_2026;
+-- OPEN SYMMETRIC KEY CreditCardKey DECRYPTION BY CERTIFICATE TDECert_SalesDB;
+-- OPEN SYMMETRIC KEY CreditCardKey_2026 DECRYPTION BY CERTIFICATE TDECert_SalesDB_2026;
 -- UPDATE dbo.CustomerPayment SET EncryptedCCN = 
 --   ENCRYPTBYKEY(KEY_GUID('CreditCardKey_2026'), DECRYPTBYKEY(EncryptedCCN));
 -- CLOSE ALL SYMMETRIC KEYS;
@@ -138,7 +138,7 @@ BACKUP DATABASE [HRPayroll]
 TO DISK = N'\\backup-server\HRPayroll\HRPayroll_Full.bak'
 WITH ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = BackupEncryptCert),
 COMPRESSION, STATS = 10;
--- Note: Must create new BackupEncryptCert first (current one expired)
+-- Note: rotate BackupEncryptCert before it expires on 2026-07-15, or these backups will fail
 ```
 
 **5. Back up all certificates and master keys (A3, A37, A44, A47)**
@@ -270,8 +270,9 @@ ALTER SERVER AUDIT [EncryptionKeyAudit] WITH (STATE = ON);
 USE SalesDB;
 CREATE DATABASE AUDIT SPECIFICATION [SalesDB_KeyAccessAudit]
 FOR SERVER AUDIT [EncryptionKeyAudit]
-ADD (SCHEMA_OBJECT_ACCESS_GROUP),
-ADD (DATABASE_OBJECT_ACCESS_GROUP)
+ADD (DATABASE_OBJECT_ACCESS_GROUP),
+ADD (DATABASE_OBJECT_CHANGE_GROUP),
+ADD (DATABASE_OBJECT_PERMISSION_CHANGE_GROUP)
 WITH (STATE = ON);
 ```
 
@@ -284,19 +285,21 @@ WITH (STATE = ON);
 | PCI DSS v4 Req 3.4 | PAN must be unreadable at rest | **FAIL** | CreditCardNumber, CVV stored in plaintext |
 | PCI DSS v4 Req 3.5 | Key custodians documented, dual control | **FAIL** | No key backup procedures; no custodian documentation |
 | PCI DSS v4 Req 4.2 | TLS 1.2+ for cardholder data in transit | **FAIL** | Remote sessions without encryption; self-signed cert |
-| PCI DSS v4 | No RC4 or 3DES | **FAIL** | RC4_128 and TRIPLE_DES_3KEY active in SalesDB |
+| PCI DSS v4 | No RC4 or 3DES | **FAIL** | RC4 and TRIPLE_DES_3KEY active in SalesDB |
 | HIPAA §164.312(a)(2)(iv) | Encryption of PHI at rest | **PARTIAL** | HRPayroll (PHI database) not encrypted |
 | HIPAA §164.312(e)(2)(ii) | Transmission security | **FAIL** | Unencrypted remote sessions |
 | HIPAA §164.312(b) | Audit controls | **FAIL** | No SQL Server Audit |
 | GDPR Art. 32 | Encryption as appropriate technical measure | **FAIL** | HRPayroll (personal data) unencrypted; plaintext transport |
 | GDPR Art. 25 | Data protection by design | **FAIL** | No sensitivity classification; no column encryption on PII |
 
+*Requirement numbers are Unverified against Microsoft Learn — confirm each against the current PCI DSS v4.0.1, HIPAA and GDPR text before citing them in audit evidence.*
+
 ---
 
 ## Next Steps
 
 1. **Today:** Remove RC4 key (SessionTokenKey) immediately — no valid use case; any usage indicates broken design
-2. **Today:** Rotate TDECert_SalesDB; create and back up new cert off-server
+2. **This week:** Rotate TDECert_SalesDB; create and back up new cert off-server
 3. **Today:** Capture SMK and DMK backups for all databases; store off-server in secure location
 4. **This week:** Enable TDE on HRPayroll; rotate BackupEncryptCert; update HRPayroll backup jobs to use encryption; fix HRPayroll DMK to use SMK encryption
 5. **This week:** Configure ForceEncryption + CA-signed TLS certificate; coordinate app teams to remove `TrustServerCertificate=True` from connection strings

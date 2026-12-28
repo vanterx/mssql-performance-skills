@@ -358,7 +358,9 @@ Before completing rotation, ensure all application servers and secondary replica
 
 ```sql
 -- Verify the rotation: each CEK should show the new CMK
-SELECT cek.name AS cek_name, cmk.name AS cmk_name, cekv.create_date
+-- sys.column_encryption_key_values has no create_date; use the cek and cmk dates
+SELECT cek.name AS cek_name, cmk.name AS cmk_name,
+       cek.create_date AS cek_created, cmk.create_date AS cmk_created
 FROM sys.column_encryption_key_values cekv
 JOIN sys.column_encryption_keys cek ON cekv.column_encryption_key_id = cek.column_encryption_key_id
 JOIN sys.column_master_keys cmk ON cekv.column_master_key_id = cmk.column_master_key_id;

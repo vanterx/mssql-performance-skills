@@ -146,12 +146,71 @@ UNVERIFIED_CLAIMS: Sequence[Dict[str, object]] = (
         "asserts": re.compile(r"5,?000\s*(?:×|\*|x)\s*hours", re.I),
         "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
     },
+    {
+        # Learn documents SQL Server's deprecation of non-AES algorithms (2016),
+        # not NIST SP 800-131A dates; sqlencryption-review A5/A17 severity rests on it.
+        "name": "NIST 3DES 2023 cutoff",
+        "asserts": re.compile(r"disallows\s+3DES\s+after\s+2023", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # PCI DSS requirement numbers are not on Learn (A20, A41, A93).
+        "name": "PCI-DSS Requirement 3.7.3 annual key change",
+        "asserts": re.compile(r"PCI-DSS\s+(?:v4\.0\s+)?Requirement\s+3\.7\.3", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # sys.symmetric_keys.modify_date is only "date the key was modified";
+        # rotation of key material is not recorded (A20, A41, A93).
+        "name": "modify_date = create_date as never-rotated proxy",
+        "asserts": re.compile(r"modify_date\s*=\s*create_date", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # No Learn page documents an Azure SQL Database infrastructure-encryption
+        # toggle on the TDE blade (A78).
+        "name": "Azure SQL infrastructure encryption toggle",
+        "asserts": re.compile(r"\"Infrastructure encryption\"\s+toggle", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # Sets the A39 Critical severity; Learn documents the deprecation only.
+        "name": "RSA_512 factoring time",
+        "asserts": re.compile(r"factored\s+in\s+hours|factorable\s+with\s+modest", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # NIST dates for RSA_1024 are not on Learn (A39).
+        "name": "NIST RSA_1024 2013 cutoff",
+        "asserts": re.compile(r"(?:prohibited|disallowed)\s+RSA_1024\s+(?:for\s+government\s+use\s+)?after\s+2013", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
 )
 
 # ---------------------------------------------------------------------------
 # Check 53: claims that were wrong once. Keep this list short and tie every
 # entry to a defect that actually shipped.
 # ---------------------------------------------------------------------------
+# provider_version / sqlcrypt_version are on sys.dm_cryptographic_provider_properties;
+# certificate_id / connection_auth_desc are on the typed endpoint views. The
+# lookbehind and the trailing ';' let the corrected "pp.provider_version ... AS p"
+# joins pass.
+_ENC_WRONG_VIEW = re.compile(
+    r"sys\.cryptographic_providers\.(?:provider|sqlcrypt)_version"
+    r"|(?<![.\w])(?:provider|sqlcrypt)_version\s+FROM\s+sys\.cryptographic_providers\s*;"
+    r"|sys\.endpoints\s+(?:AS\s+)?\w+\s+(?:LEFT\s+)?JOIN\s+(?:master\.)?sys\.certificates"
+    r"|sys\.endpoints`?\s+WHERE\s+`?type_desc\s*=\s*'(?:SERVICE_BROKER|DATABASE_MIRRORING)'`?"
+    r"\s+AND\s+`?connection_auth_desc", re.I)
+_ENC_WRONG_VIEW_WHY = ("provider_version/sqlcrypt_version are on sys.dm_cryptographic_provider_properties; "
+                       "certificate_id/connection_auth_desc are on sys.database_mirroring_endpoints and "
+                       "sys.service_broker_endpoints, not sys.endpoints")
+# The closing quote after SYMMETRIC_KEY lets the correct SYMMETRIC_KEYS pass.
+_ENC_BAD_LITERAL = re.compile(
+    r"cekv\.create_date"
+    r"|class_desc\s*(?:=|IN)\s*\(?\s*'(?:SYMMETRIC_KEY|CERTIFICATE_OBJECT)'", re.I)
+_ENC_BAD_LITERAL_WHY = ("sys.column_encryption_key_values has no create_date; sys.database_permissions "
+                        "class_desc values are SYMMETRIC_KEYS and CERTIFICATE")
+
 CLAIM_SENTINELS: Sequence[Dict[str, object]] = (
     {
         "path": "skills/sqlplan-review/SKILL.md",
@@ -240,6 +299,44 @@ CLAIM_SENTINELS: Sequence[Dict[str, object]] = (
         "pattern": re.compile(r"PRIVATE\s+KEY\s*\([^)]*ENCRYPTION\s+BY\s+DATABASE\s+MASTER\s+KEY", re.I),
         "why": "ALTER CERTIFICATE has no ENCRYPTION BY DATABASE MASTER KEY; DECRYPTION BY "
                "PASSWORD alone moves the private key under the DMK (MS Learn Example D)",
+    },
+    # sqlencryption-review shipped queries against columns that live on other views.
+    # Scoped to the shipped files that carry encryption queries.
+    {
+        "path": "skills/sqlencryption-review/SKILL.md",
+        "kind": "must_not",
+        "pattern": _ENC_WRONG_VIEW,
+        "why": _ENC_WRONG_VIEW_WHY,
+    },
+    {
+        "path": "skills/sqlencryption-review/references/check-explanations.md",
+        "kind": "must_not",
+        "pattern": _ENC_WRONG_VIEW,
+        "why": _ENC_WRONG_VIEW_WHY,
+    },
+    {
+        "path": "skills/sqlencryption-review/SKILL.md",
+        "kind": "must_not",
+        "pattern": _ENC_BAD_LITERAL,
+        "why": _ENC_BAD_LITERAL_WHY,
+    },
+    {
+        "path": "skills/sqlencryption-review/references/check-explanations.md",
+        "kind": "must_not",
+        "pattern": _ENC_BAD_LITERAL,
+        "why": _ENC_BAD_LITERAL_WHY,
+    },
+    {
+        "path": "skills/sqlencryption-review/references/howto-always-encrypted.md",
+        "kind": "must_not",
+        "pattern": _ENC_BAD_LITERAL,
+        "why": _ENC_BAD_LITERAL_WHY,
+    },
+    {
+        "path": "skills/sqlencryption-review/scripts/capture-all-encryption.ps1",
+        "kind": "must_not",
+        "pattern": _ENC_BAD_LITERAL,
+        "why": _ENC_BAD_LITERAL_WHY,
     },
 )
 
