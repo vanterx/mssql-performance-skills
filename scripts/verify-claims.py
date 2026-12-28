@@ -173,6 +173,18 @@ UNVERIFIED_CLAIMS: Sequence[Dict[str, object]] = (
         "asserts": re.compile(r"\"Infrastructure encryption\"\s+toggle", re.I),
         "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
     },
+    {
+        # Sets the A39 Critical severity; Learn documents the deprecation only.
+        "name": "RSA_512 factoring time",
+        "asserts": re.compile(r"factored\s+in\s+hours|factorable\s+with\s+modest", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # NIST dates for RSA_1024 are not on Learn (A39).
+        "name": "NIST RSA_1024 2013 cutoff",
+        "asserts": re.compile(r"(?:prohibited|disallowed)\s+RSA_1024\s+(?:for\s+government\s+use\s+)?after\s+2013", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
 )
 
 # ---------------------------------------------------------------------------

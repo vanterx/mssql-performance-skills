@@ -286,7 +286,7 @@ TDE_ProductionDB 2025-08-15     22              -- Warning: expires in 22 days
 ### A5 — TDE DEK using non-AES_256 algorithm
 
 **What it means**
-The Database Encryption Key (DEK) can be created with AES_128, AES_192, AES_256, or TRIPLE_DES_3KEY. All non-AES algorithms are deprecated in SQL Server since SQL Server 2016, and a TRIPLE_DES_3KEY DEK can be created only at database compatibility level 120 or lower. NIST disallows 3DES after 2023 and PCI-DSS v4 does not accept it (both Unverified against Microsoft Learn). AES_128 and AES_192 are FIPS-approved but AES_256 is the standard recommendation for compliance frameworks.
+The Database Encryption Key (DEK) can be created with AES_128, AES_192, AES_256, or TRIPLE_DES_3KEY. All non-AES algorithms are deprecated in SQL Server since SQL Server 2016, and a TRIPLE_DES_3KEY DEK can be created only at database compatibility level 120 or lower. NIST disallows 3DES after 2023 and PCI-DSS v4 does not accept it (both Unverified against Microsoft Learn). AES_128, AES_192 and AES_256 are all supported DEK algorithms, and the Microsoft Learn examples use AES_256. That AES_128 and AES_192 are FIPS-approved, and that AES_256 is the standard recommendation of compliance frameworks, are Unverified against Microsoft Learn.
 
 **How to spot it**
 ```sql
@@ -979,7 +979,7 @@ Or via SQL Server Configuration Manager: Certificates tab shows the bound certif
 `TrustServerCertificate=True` in a connection string instructs the SQL Server driver to skip all certificate chain validation. Combined with `Encrypt=True`, the connection is encrypted, but the client accepts any certificate the server presents — including a certificate from an attacker performing a MITM attack. This is the main reason self-signed certificates are dangerous in production.
 
 **How to spot it**
-Application connection string audit — `TrustServerCertificate` is a client-side setting, and no server-side DMV or Extended Events field exposes it. Active session properties show only whether the session is encrypted:
+Application connection string audit — `TrustServerCertificate` is a client-side setting; Microsoft Learn documents only `encrypt_option` in `sys.dm_exec_connections` on the server, and that no server-side DMV or Extended Events field exposes it is Unverified against Microsoft Learn. Active session properties show only whether the session is encrypted:
 ```sql
 SELECT s.session_id, s.login_name, s.program_name, c.client_net_address, c.encrypt_option
 FROM sys.dm_exec_sessions s
@@ -1127,7 +1127,7 @@ WHERE p.type = 'C'
 ### A35 — Certificate signed with MD5 or SHA1
 
 **What it means**
-The certificate's signature hash algorithm determines how tamper-evident it is. MD5 hash collisions are computationally trivial (demonstrated by the Flame malware in 2012). SHA1 collisions have been demonstrated (SHAttered, 2017). Both are deprecated for certificate signing by all major CAs, browsers, and the NIST. `CREATE CERTIFICATE` has no signature-algorithm option: SQL Server 2016 and earlier create self-signed certificates with SHA1, and SQL Server 2017 and later use SHA2_256.
+The certificate's signature hash algorithm determines how tamper-evident it is. MD5 and SHA1 are vulnerable to hash collisions, and Microsoft recommends SHA-256 or SHA-512 instead. Microsoft's Trusted Root Program has prohibited new SHA-1 certificates since January 2016, and Microsoft Edge and Internet Explorer 11 block SHA-1 TLS certificates from May 2017. The Flame malware 2012 MD5 forgery, the SHAttered 2017 SHA-1 collision and the NIST position are Unverified against Microsoft Learn. `CREATE CERTIFICATE` has no signature-algorithm option: SQL Server 2016 and earlier create self-signed certificates with SHA1, and SQL Server 2017 and later use SHA2_256.
 
 **How to spot it**
 ```sql
@@ -1222,7 +1222,7 @@ HAVING COUNT(*) > 1;
 ### A39 — Asymmetric key using RSA_512 or RSA_1024
 
 **What it means**
-RSA key security depends on the difficulty of factoring the product of two large primes. RSA_512 can be factored in hours with consumer hardware. RSA_1024 was deprecated by NIST in 2010; academic factoring records are approaching 1024-bit numbers. NIST recommends RSA_2048 as the minimum through at least 2030, RSA_3072 through 2040 (NIST dates Unverified against Microsoft Learn).
+RSA key security depends on the difficulty of factoring the product of two large primes. SQL Server deprecates RSA_512 and RSA_1024 (usable only at database compatibility level 120 or lower), and Microsoft documents that RSA keys shorter than 2048 bits are more vulnerable to brute-force attack. The claims that RSA_512 can be factored in hours on consumer hardware and that academic factoring records are approaching 1024-bit numbers are Unverified against Microsoft Learn. NIST disallowed RSA_1024 for government use after 2013 (Unverified against Microsoft Learn). NIST recommends RSA_2048 as the minimum through at least 2030, RSA_3072 through 2040 (NIST dates Unverified against Microsoft Learn).
 
 **How to spot it**
 ```sql
@@ -2908,7 +2908,7 @@ WHERE definition LIKE '%ENCRYPTBYPASSPHRASE%';
 ### A109 — HASHBYTES using deprecated algorithm in security-sensitive context
 
 **What it means**
-`HASHBYTES` can use MD2, MD4, MD5, SHA (SHA-1), SHA1, SHA2_256, or SHA2_512. MD2/MD4/MD5 are cryptographically broken — collision attacks are practical (Flame malware used MD5 collisions to forge certificates in 2012). SHA-1 is deprecated by NIST with a 2030 sunset and is already excluded from TLS. Using these for password hashing, HMAC construction, data fingerprinting, or digital signatures provides no meaningful security guarantee.
+`HASHBYTES` can use MD2, MD4, MD5, SHA (SHA-1), SHA1, SHA2_256, or SHA2_512. MD2/MD4/MD5 are cryptographically broken — collision attacks are practical (Flame malware used MD5 collisions to forge certificates in 2012). SHA-1 is deprecated by NIST with a 2030 sunset and is already excluded from TLS (Flame, the NIST 2030 sunset and the TLS exclusion are Unverified against Microsoft Learn). Using these for password hashing, HMAC construction, data fingerprinting, or digital signatures provides no meaningful security guarantee.
 
 **How to spot it**
 ```sql

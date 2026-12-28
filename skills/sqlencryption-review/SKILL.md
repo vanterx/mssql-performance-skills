@@ -465,7 +465,7 @@ For T-SQL source-level checks (A18, A19, A43), scan provided SQL modules in `sys
 - **Fix:** Obtain a certificate from an internal CA (ADCS) or public CA (DigiCert, Let's Encrypt enterprise); install in Local Machine → Personal store; bind in SQL Server Configuration Manager → Certificates; restart SQL Server
 
 ### A29 — TrustServerCertificate=TRUE detected in connection attributes
-- **Trigger:** Connection string audit reveals `TrustServerCertificate=True` (or `TrustServerCertificate=yes`) in application configuration files — this is a client-side setting, and no server-side DMV or Extended Events field exposes it
+- **Trigger:** Connection string audit reveals `TrustServerCertificate=True` (or `TrustServerCertificate=yes`) in application configuration files — this is a client-side setting; Microsoft Learn documents only `sys.dm_exec_connections.encrypt_option` (whether the connection is encrypted) on the server, and that no server-side DMV or Extended Events field exposes TrustServerCertificate is Unverified against Microsoft Learn
 - **Severity:** Warning — TrustServerCertificate=True instructs the driver to skip the entire certificate chain validation; a network attacker can intercept the TLS handshake and present any certificate without detection
 - **Fix:** Deploy a valid CA-signed TLS certificate on the SQL Server (A28 fix); then remove `TrustServerCertificate=True` from all production connection strings; test each application after the change
 
@@ -524,7 +524,7 @@ For T-SQL source-level checks (A18, A19, A43), scan provided SQL modules in `sys
 
 ### A39 — Asymmetric key using RSA_512 or RSA_1024
 - **Trigger:** `sys.asymmetric_keys` WHERE `key_length IN (512, 1024)` AND `name NOT LIKE '##%'`
-- **Severity:** Critical for RSA_512 (factorable with modest computational resources as demonstrated by researchers); Warning for RSA_1024 (NIST SP 800-131A prohibited RSA_1024 after 2013 for government use; CAs stopped issuing 1024-bit certs in 2013 — both Unverified against Microsoft Learn)
+- **Severity:** Critical for RSA_512 (deprecated in SQL Server; the claim that it is factorable with modest computational resources is Unverified against Microsoft Learn); Warning for RSA_1024 (deprecated in SQL Server and usable only at database compatibility level 120 or lower; NIST SP 800-131A disallowed RSA_1024 for government use after 2013 and CAs stopped issuing 1024-bit certificates in 2013 — both Unverified against Microsoft Learn)
 - **Fix:** `CREATE ASYMMETRIC KEY [new_key] WITH ALGORITHM = RSA_2048`; re-encrypt any symmetric keys protected by the old asymmetric key: `ALTER SYMMETRIC KEY [sk] ADD ENCRYPTION BY ASYMMETRIC KEY [new_key]; ALTER SYMMETRIC KEY [sk] DROP ENCRYPTION BY ASYMMETRIC KEY [old_key]`; then `DROP ASYMMETRIC KEY [old_key]`
 
 ### A40 — CONTROL permission on an encryption key granted to a non-sysadmin principal
