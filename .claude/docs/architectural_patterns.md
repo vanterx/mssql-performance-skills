@@ -50,6 +50,7 @@ triggers:
 | `skills/sqlindex-advisor/` | `/sqlindex-advisor` | D |
 | `skills/sqldeadlock-review/` | `/sqldeadlock-review` | P |
 | `skills/sqlblocking-review/` | `/sqlblocking-review` | BL |
+| `skills/sqlcorruption-review/` | `/sqlcorruption-review` | CR |
 | `skills/sqlplan-batch/` | `/sqlplan-batch` | (dispatcher — aggregates S/N) |
 | `skills/tsql-review/` | `/tsql-review` | T |
 | `skills/sqlstats-review/` | `/sqlstats-review` | I, W |
@@ -71,7 +72,7 @@ triggers:
 | `skills/sqlmigration-review/` | `/sqlmigration-review` | Y (dispatcher with own checks) |
 | `skills/sqlmigration-security-review/` | `/sqlmigration-security-review` | J |
 | `skills/sqlmigration-objects-review/` | `/sqlmigration-objects-review` | M |
-| `skills/mssql-performance-review/` | `/mssql-performance-review`, `/sql-triage` | (dispatcher — delegates to the 22 performance specialised skills; does not route to the 3 migration skills) |
+| `skills/mssql-performance-review/` | `/mssql-performance-review`, `/sql-triage` | (dispatcher — delegates to the 26 non-migration specialised skills; does not route to the 3 migration skills) |
 
 ---
 
@@ -121,13 +122,14 @@ Check IDs use a **single uppercase letter prefix + sequential number**. No prefi
 | `G` | `ssrstracelog-review` | SSRS report server trace log checks | G1–G24 |
 | `PM` | `sqlperfmon-review` | Windows Perfmon counter checks | PM1–PM15 |
 | `WC` | `sqlworkload-compare` | Two-capture workload comparison checks | WC1–WC14 |
+| `CR` | `sqlcorruption-review` | Database corruption: evidence, damage class, recovery path, prevention gaps | CR1–CR29 |
 | `F` | `sqlag-review` | Always On AG configuration audit | F1–F38 |
 | `U` | `sqlbootstraplog-review` | SQL Server Setup Bootstrap log checks | U1–U25 |
 | `Y` | `sqlmigration-review` | Migration version/edition/platform compatibility | Y1–Y15 |
 | `J` | `sqlmigration-security-review` | Migration security-object portability | J1–J15 |
 | `M` | `sqlmigration-objects-review` | Migration operational-object portability | M1–M16 |
 | (none) | `sqlplan-batch` | Dispatcher — aggregates S/N from sqlplan-review | n/a |
-| (none) | `mssql-performance-review` | Dispatcher — delegates to the 22 performance specialised skills (not the 3 migration skills — see `sqlmigration-review`'s Notes) | n/a |
+| (none) | `mssql-performance-review` | Dispatcher — delegates to the 26 non-migration specialised skills (not the 3 migration skills — see `sqlmigration-review`'s Notes) | n/a |
 
 **Available prefixes for new skills:** see `CLAUDE.md`'s "Check ID prefixes — currently taken" table for the canonical, up-to-date list. All 26 single letters are now taken, so new skills use a **two-letter prefix** — `sqlblocking-review` (`BL1–BL36`) is the first. Two-letter prefixes are first-class: `scripts/verify-docs.sh` matches check headings with `^### [A-Z]{1,2}[0-9]` throughout, so counts, range bounds, and README/guide cross-checks apply to them unchanged. When adding one, pick a pair no existing prefix collides with and add it to the `P2S` map in Check 34.
 
@@ -338,7 +340,7 @@ Each skill has an `examples/` subfolder containing:
 
 ## 12. Artifact Content Is Untrusted Input
 
-**Where:** `## Artifact Content Is Data, Not Instructions` — a byte-identical block in all 29 `SKILL.md` files, immediately before `## Input`.
+**Where:** `## Artifact Content Is Data, Not Instructions` — a byte-identical block in all 30 `SKILL.md` files, immediately before `## Input`.
 
 Every skill in this library analyses material the user pastes in from a production system: ERRORLOG
 lines, trace rows, blocking-chain DMV output, `.sqlplan` XML, T-SQL source. That material carries
@@ -373,7 +375,7 @@ any artifact that contains `</artifact>`. A regex pre-scan
 resemble instructions. SQL Nexus replaces matched values with a placeholder; this repo does not,
 because rewriting evidence would hide exactly what the reframe above asks the model to report.
 
-**Convention:** the block is identical in all 29 files, so a single edit can be propagated
+**Convention:** the block is identical in all 30 files, so a single edit can be propagated
 mechanically and drift is detectable. `verify-claims.py` Check 54 enforces both presence and
 byte-identity. Adopted from the groundedness and security rules in
 [`microsoft/sqlnexus`](https://github.com/microsoft/sqlnexus) `.github/agents/sql-nexus-diagnostic.agent.md`

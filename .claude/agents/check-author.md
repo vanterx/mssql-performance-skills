@@ -46,7 +46,7 @@ Update every place that states this skill's count, its range or the repo total. 
 - `.claude-plugin/marketplace.json` and `.claude-plugin/plugin.json` totals
 - [skills/VERSION_COMPATIBILITY.md](../../skills/VERSION_COMPATIBILITY.md) totals
 
-Then grep the repo for the old total and the old range (for example `950 checks`, `V1–V45`) to catch any copy the list missed.
+Then grep the repo for the old total and the old range (for example `979 checks`, `V1–V45`) to catch any copy the list missed.
 
 ## Gates
 

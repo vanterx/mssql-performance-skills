@@ -8,6 +8,7 @@ const ALL_SKILL_NAMES = [
   "sqlblocking-review",
   "sqlbootstraplog-review",
   "sqlclusterlog-review",
+  "sqlcorruption-review",
   "sqldbconfig-review",
   "sqldeadlock-review",
   "sqldiskio-review",
@@ -60,9 +61,13 @@ describe("ARTIFACT_SKILL_MAP", () => {
     expect(ARTIFACT_SKILL_MAP["workloadcompare"]).toEqual(["sqlworkload-compare"]);
   });
 
+  it("routes corruption to sqlcorruption-review", () => {
+    expect(ARTIFACT_SKILL_MAP["corruption"]).toEqual(["sqlcorruption-review"]);
+  });
+
   it("route_artifact enum accepts exactly the map's artifact types", () => {
     expect([...ARTIFACT_TYPES].sort()).toEqual(Object.keys(ARTIFACT_SKILL_MAP).sort());
-    for (const t of ["blocking", "perfmon", "workloadcompare"]) {
+    for (const t of ["blocking", "perfmon", "workloadcompare", "corruption"]) {
       expect(ARTIFACT_TYPES).toContain(t);
     }
   });

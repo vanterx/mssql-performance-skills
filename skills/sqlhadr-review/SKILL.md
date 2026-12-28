@@ -558,5 +558,8 @@ Create directories as needed. When `--verbose` is not present, write nothing to 
   during what was intended as a manual-restore workflow. Also run `/sqlag-review` for F15
   (read-only routing URL absent on a readable secondary) — this is the canonical check for
   that condition; the equivalent `sqlhadr-review` check (H21) is retired.
+- `/sqlcorruption-review` — When a database is SUSPENDED or SUSPECT after a page error, or
+  `sys.dm_hadr_auto_page_repair` has rows: CR23 reads the repair history, CR15 covers recovery
+  inside the AG, and CR27 checks that CHECKDB runs on every replica.
 
 - **mssql-performance-review** — Orchestrator that routes mixed artifacts to multiple specialised skills (this one included), runs an adversarial root-cause check, and produces a single consolidated report with evidence chain, risk-rated fixes, and rollback. Use when you have several artifact types together or describe a symptom without knowing which skill to run.

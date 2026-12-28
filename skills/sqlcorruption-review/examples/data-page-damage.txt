@@ -1,0 +1,86 @@
+Capture notes (from the DBA team)
+---------------------------------
+Server MRD-SQL01, SQL Server 2017 CU31 Standard edition, standalone (no availability group).
+Captured Thu 2026-11-12 09:30 with capture-corruption-evidence.sql, plus a full CHECKDB run last night.
+A month-end report failed with error 824 on Sunday. The table still works for most queries.
+Plan under discussion:
+  - Saturday 2026-11-14: detach MeridianClaims, copy the files to the new SQL Server 2022 server, attach there.
+  - If CHECKDB still shows errors on the new server, run REPAIR_ALLOW_DATA_LOSS.
+  - The storage admin wants to run chkdsk E: /f today at lunch without stopping SQL Server.
+Backups older than 14 days are deleted by the job "Cleanup backups" every night at 01:00
+(a file is deleted on the first run after it is 14 days old).
+
+=== CHECKDB output, Wed 2026-11-11 21:00 ===
+Command: DBCC CHECKDB (N'MeridianClaims') WITH NO_INFOMSGS
+
+Msg 8939, Level 16, State 98, Line 1
+Table error: Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data), page (1:90417). Test (IS_OFF (BUF_IOERR, pBUF->bstat)) failed. Values are 133129 and -4.
+Msg 8928, Level 16, State 1, Line 1
+Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data): Page (1:90417) could not be processed. See other errors for details.
+Msg 8976, Level 16, State 1, Line 1
+Table error: Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data). Page (1:90417) was not seen in the scan although its parent (1:90112) and previous (1:90416) refer to it. Check any previous errors.
+Msg 8978, Level 16, State 1, Line 1
+Table error: Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data). Page (1:90418) is missing a reference from previous page (1:90417). Possible chain linkage problem.
+Msg 8939, Level 16, State 98, Line 1
+Table error: Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data), page (1:112804). Test (IS_OFF (BUF_IOERR, pBUF->bstat)) failed. Values are 133129 and -4.
+Msg 8928, Level 16, State 1, Line 1
+Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data): Page (1:112804) could not be processed. See other errors for details.
+Msg 8976, Level 16, State 1, Line 1
+Table error: Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data). Page (1:112804) was not seen in the scan although its parent (1:112640) and previous (1:112803) refer to it. Check any previous errors.
+Msg 8978, Level 16, State 1, Line 1
+Table error: Object ID 1221579390, index ID 1, partition ID 72057594043301888, alloc unit ID 72057594048675840 (type In-row data). Page (1:112805) is missing a reference from previous page (1:112804). Possible chain linkage problem.
+CHECKDB found 0 allocation errors and 8 consistency errors in table 'ClaimHistory' (object ID 1221579390).
+CHECKDB found 0 allocation errors and 8 consistency errors in database 'MeridianClaims'.
+repair_allow_data_loss is the minimum repair level for the errors found by DBCC CHECKDB (MeridianClaims).
+
+=== Indexes on dbo.ClaimHistory ===
+index_id  name                        type_desc     key_columns       included_columns
+1         PK_ClaimHistory             CLUSTERED     ClaimHistoryId    -
+2         IX_ClaimHistory_ClaimId     NONCLUSTERED  ClaimId           Status, ChangedOn
+
+--- 2. Database state ---
+name            state_desc  user_access_desc  recovery_model_desc  page_verify_option_desc  last_good_checkdb        days_since_good_checkdb
+MeridianClaims  ONLINE      MULTI_USER        FULL                 CHECKSUM                 2026-10-25 22:14:30.557  18
+
+--- 4. Suspect pages ---
+rows_in_table  row_limit
+2              1000
+database_name   database_id  file_id  page_id  event_type  event_type_desc  error_count  last_update_date
+MeridianClaims  7            1        90417    2           bad checksum     6            2026-11-11 21:08:33.120
+MeridianClaims  7            1        112804   2           bad checksum     3            2026-11-11 21:10:02.870
+
+--- 5. Backup history (MeridianClaims) ---
+type  backup_finish_date   recovery_model  is_copy_only  has_backup_checksums  is_damaged  begins_log_chain  first_lsn         last_lsn          physical_device_name
+D     2026-11-01 02:38:51  FULL            0             1                     0           0                 8790000000120001  8790000000540001  \\mrd-bak01\sql\MeridianClaims_full_20261101.bak
+L     2026-11-01 20:00:09  FULL            0             1                     0           0                 8788000000910001  8796000003310001  \\mrd-bak01\sql\MeridianClaims_log_20261101.trn
+L     2026-11-02 20:00:11  FULL            0             1                     0           0                 8796000003310001  8803000001450001  \\mrd-bak01\sql\MeridianClaims_log_20261102.trn
+L     2026-11-03 20:00:10  FULL            0             1                     0           0                 8803000001450001  8812000004410001  \\mrd-bak01\sql\MeridianClaims_log_20261103.trn
+L     2026-11-04 20:00:12  FULL            0             1                     0           0                 8812000004410001  8821000000760001  \\mrd-bak01\sql\MeridianClaims_log_20261104.trn
+L     2026-11-05 20:00:14  FULL            0             1                     0           0                 8821000000760001  8830000001920001  \\mrd-bak01\sql\MeridianClaims_log_20261105.trn
+D     2026-11-08 02:41:10  FULL            0             1                     1           0                 8851000000370001  8851000000890001  \\mrd-bak01\sql\MeridianClaims_full_20261108.bak
+L     2026-11-08 20:00:11  FULL            0             1                     0           1                 8851000000370001  8858000002260001  \\mrd-bak01\sql\MeridianClaims_log_20261108.trn
+L     2026-11-09 20:00:10  FULL            0             1                     0           0                 8858000002260001  8866000000480001  \\mrd-bak01\sql\MeridianClaims_log_20261109.trn
+L     2026-11-10 20:00:12  FULL            0             1                     0           0                 8866000000480001  8873000001170001  \\mrd-bak01\sql\MeridianClaims_log_20261110.trn
+L     2026-11-11 20:00:13  FULL            0             1                     0           0                 8873000001170001  8881000003050001  \\mrd-bak01\sql\MeridianClaims_log_20261111.trn
+
+--- 6. Log chain gaps ---
+database_name   previous_finish      previous_last_lsn  next_first_lsn    next_finish          begins_log_chain
+MeridianClaims  2026-11-05 20:00:14  8830000001920001   8851000000370001  2026-11-08 20:00:11  1
+
+--- 8. Agent alerts ---
+message_id  alert_name  enabled  operators_notified
+823         Error 823   1        1
+824         Error 824   1        1
+825         NULL        NULL     0
+829         NULL        NULL     0
+832         NULL        NULL     0
+
+--- 9. ERRORLOG entries ---
+2026-11-06 11:52:40.33 spid58      Setting database option RECOVERY to SIMPLE for database 'MeridianClaims'.
+2026-11-06 12:07:18.91 spid58      Setting database option RECOVERY to FULL for database 'MeridianClaims'.
+2026-11-08 02:29:47.05 spid66      Error: 824, Severity: 24, State: 2.
+2026-11-08 02:29:47.05 spid66      SQL Server detected a logical consistency-based I/O error: incorrect checksum (expected: 0x51a7c3d0; actual: 0x11a7c3d0). It occurred during a read of page (1:90417) in database ID 7 at offset 0x0000002c262000 in file 'E:\Data\MeridianClaims.mdf'.
+2026-11-11 21:52:19.64 spid71      DBCC CHECKDB (MeridianClaims) WITH no_infomsgs executed by MERIDIAN\dba01 found 8 errors and repaired 0 errors. Elapsed time: 0 hours 52 minutes 19 seconds.
+
+=== Backup job step (weekly full) ===
+BACKUP DATABASE MeridianClaims TO DISK = N'\\mrd-bak01\sql\MeridianClaims_full_20261108.bak' WITH CHECKSUM, CONTINUE_AFTER_ERROR, COMPRESSION, INIT;

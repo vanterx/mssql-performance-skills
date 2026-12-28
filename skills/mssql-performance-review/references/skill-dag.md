@@ -43,6 +43,7 @@ Some skill outputs always inform another skill. These are static edges:
 | sqlerrorlog-review → sqlspn-review (when Kerberos errors in ERRORLOG) | Login burst with NTLM fallback signals SPN issue |
 | sqlworkload-compare → sqlplan-compare (for the top WC2 regression) | A regression named by query_hash needs one plan from each side to explain it |
 | sqlworkload-compare → sqldbconfig-review (when WC11–WC13 fire) | A changed setting may also be a poor one; B-checks grade it on its own merits |
+| sqlcorruption-review → sqlerrorlog-review and sqldiskio-review (when CR1, CR2 or CR3 fires) | The first 823/824/825 needs a timeline, and the volume behind it needs its latency checked |
 
 These edges are deterministic from the input set.
 
@@ -58,6 +59,7 @@ Some edges only appear when a probe's findings open them. The DAG walker adds th
 | sqlstats-review fires I5 (single table dominates reads) | sqlstats-review → sqlindex-advisor (specifically for that table) |
 | sqlprocstats-review fires R1 (proc CPU hotspot) | sqlprocstats-review → sqlplan-review (for the hot proc's plan) |
 | sqlworkload-compare fires WC9 (wait-driven regression) or WC14 | sqlworkload-compare → sqlwait-review and sqlblocking-review (current window) |
+| sqlerrorlog-review fires E16 (corruption warning) | sqlerrorlog-review → sqlcorruption-review (classifies the damage and the recovery path; runs ahead of the remaining performance probes) |
 
 Dynamic edges are how the orchestrator adapts: a finding in one skill creates a follow-up edge to another skill that would not have run otherwise.
 
@@ -180,6 +182,7 @@ This catalogue grows as new findings reveal cross-skill dependencies. Each entry
 | sqlprocstats-review | R1 CPU hotspot | sqlplan-review | Hot proc plan |
 | sqlprocstats-review | R10 spills | sqlwait-review | Memory grant waits |
 | sqlerrorlog-review | E1 AG failover | sqlclusterlog-review + sqlhadr-review | Failover root cause chain |
+| sqlerrorlog-review | E16 corruption warning | sqlcorruption-review | Damage class and recovery path, ahead of performance probes |
 | sqlerrorlog-review | E22 login burst with Kerberos | sqlspn-review | SPN / delegation root cause |
 | sqlerrorlog-review | E15 I/O slow warning | sqlwait-review | Confirm with file-level latency |
 | sqlclusterlog-review | L6 quorum loss | sqlhadr-review | Confirm AG state |

@@ -21,7 +21,7 @@ You add one new skill to the library and register it everywhere the repo lists s
 ## Decide before writing
 
 1. **Scope:** confirm that no existing skill already analyses this artifact. If one partly does, name the overlapping checks and route to that skill from the new skill's Companion Skills instead of duplicating them.
-2. **Prefix:** all 26 single letters are taken. Pick an unused two-letter prefix that collides with no existing prefix (`BL`, `PM` and `WC` are taken). A dispatcher skill with no checks of its own has no prefix.
+2. **Prefix:** all 26 single letters are taken. Pick an unused two-letter prefix that collides with no existing prefix (`BL`, `PM`, `WC` and `CR` are taken). A dispatcher skill with no checks of its own has no prefix.
 3. **Credits:** if the skill adapts someone else's skill, tool or method, record the source now. It goes in Purpose, in `references/community-practices.md`, and in the commit message.
 
 ## Create
@@ -55,7 +55,7 @@ It must not contain a dollar sign followed by a digit or `[`, or a bare ALWAYS /
 - `.claude-plugin/marketplace.json` and `.claude-plugin/plugin.json` counts.
 - The Companion Skills sections of related skills, in both directions (§8).
 
-Then grep for the old skill count (for example `29 skills`, `all 29`) and the old check total, to catch copies the list missed.
+Then grep for the old skill count (for example `30 skills`, `all 30`) and the old check total, to catch copies the list missed.
 
 ## Validate and gate
 

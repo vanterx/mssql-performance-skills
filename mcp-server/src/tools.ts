@@ -31,6 +31,7 @@ export const ARTIFACT_SKILL_MAP: Record<string, string[]> = {
   migrationobjects:  ["sqlmigration-objects-review"],
   perfmon:     ["sqlperfmon-review"],
   workloadcompare: ["sqlworkload-compare"],
+  corruption:  ["sqlcorruption-review"],
   mixed:       ["mssql-performance-review"],
 };
 
@@ -134,7 +135,8 @@ export function registerTools(server: McpServer, skills: SkillMeta[]): void {
           "migrationobjects = SQL Agent jobs, linked servers, Database Mail, and other instance-level objects for a migration; " +
           "blocking = blocking-chain DMV output or blocked process reports; " +
           "perfmon = Windows Performance Monitor counters (relog CSV) or sys.dm_os_performance_counters output; " +
-          "workloadcompare = two captures of the same workload (baseline and current periods, or two servers) to compare. " +
+          "workloadcompare = two captures of the same workload (baseline and current periods, or two servers) to compare; " +
+          "corruption = DBCC CHECKDB output, errors 823/824/825/832, suspect_pages rows, or backup history for a damaged database. " +
           "Use 'mixed' when the artifact combines multiple types or the type is unknown — routes to the mssql-performance-review orchestrator."
         ),
     },

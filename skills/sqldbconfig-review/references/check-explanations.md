@@ -502,7 +502,7 @@ WHERE page_verify_option_desc <> 'CHECKSUM'
 ```sql
 -- Problem: legacy database uses TORN_PAGE_DETECTION — weaker protection
 ALTER DATABASE [LegacyDB] SET PAGE_VERIFY CHECKSUM;
--- Change applies to newly written pages; existing pages are checked on read
+-- Existing pages get a checksum only when they are next written, not when they are read
 -- No impact to live operations
 ```
 

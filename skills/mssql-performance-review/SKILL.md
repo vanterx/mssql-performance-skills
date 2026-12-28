@@ -1,6 +1,6 @@
 ---
 name: mssql-performance-review
-description: Agentic offline orchestrator for end-to-end SQL Server performance reviews. Forms hypotheses from artifacts or symptoms, dispatches the specialised review skills (tsql-review, sqlplan-review, sqlwait-review, sqlstats-review, sqltrace-review, sqlquerystore-review, sqlprocstats-review, sqldeadlock-review, sqlblocking-review, sqlhadr-review, sqlag-review, sqlclusterlog-review, sqlerrorlog-review, sqlspn-review, sqlplan-compare, sqlindex-advisor, sqlplan-batch, sqlmemory-review, sqldiskio-review, sqlencryption-review, sqldbconfig-review, sqlbootstraplog-review, ssrstracelog-review), runs an adversarial check on the primary root cause, and produces a consolidated fix priority with explicit evidence chain, risk, and rollback for each recommendation. Use this skill whenever a user has mixed SQL Server artifacts (.sqlplan, .sql, statistics output, trace data, wait stats, blocking chain output, deadlock XML, AG / cluster / ERRORLOG, setspn output, Query Store, procstats, memory clerks, file I/O stats, encryption audit, sp_configure output, setup bootstrap logs, SSRS report server trace logs, AG catalog view output) and is not sure which specialised skill to run, or when the user describes a symptom ("CPU is high", "sessions are blocked", "AG failed over", "this query is slow", "SSRS reports timing out", "AG backup failing on secondary") and needs the analysis routed for them. Trigger on /mssql-performance-review, /mssql-perf-review, /mssql-full-review, /sql-triage, full SQL Server performance review, end-to-end SQL Server review, root cause analysis with mixed artifacts. Strictly offline — never opens a connection to SQL Server.
+description: Agentic offline orchestrator for end-to-end SQL Server performance reviews. Forms hypotheses from artifacts or symptoms, dispatches the specialised review skills (tsql-review, sqlplan-review, sqlwait-review, sqlstats-review, sqltrace-review, sqlquerystore-review, sqlprocstats-review, sqldeadlock-review, sqlblocking-review, sqlhadr-review, sqlag-review, sqlclusterlog-review, sqlerrorlog-review, sqlspn-review, sqlplan-compare, sqlindex-advisor, sqlplan-batch, sqlmemory-review, sqldiskio-review, sqlencryption-review, sqldbconfig-review, sqlbootstraplog-review, ssrstracelog-review, sqlcorruption-review), runs an adversarial check on the primary root cause, and produces a consolidated fix priority with explicit evidence chain, risk, and rollback for each recommendation. Use this skill whenever a user has mixed SQL Server artifacts (.sqlplan, .sql, statistics output, trace data, wait stats, blocking chain output, deadlock XML, AG / cluster / ERRORLOG, setspn output, Query Store, procstats, memory clerks, file I/O stats, encryption audit, sp_configure output, setup bootstrap logs, SSRS report server trace logs, AG catalog view output, DBCC CHECKDB output or suspect pages) and is not sure which specialised skill to run, or when the user describes a symptom ("CPU is high", "sessions are blocked", "AG failed over", "this query is slow", "SSRS reports timing out", "AG backup failing on secondary", "CHECKDB reports errors") and needs the analysis routed for them. Trigger on /mssql-performance-review, /mssql-perf-review, /mssql-full-review, /sql-triage, full SQL Server performance review, end-to-end SQL Server review, root cause analysis with mixed artifacts. Strictly offline — never opens a connection to SQL Server.
 triggers:
   - /mssql-performance-review
   - /mssql-perf-review
@@ -12,7 +12,7 @@ triggers:
 
 ## Purpose
 
-A dispatch skill that turns a mixed pile of SQL Server artifacts (or a symptom description) into a single, evidence-backed performance review. It does not redefine any checks — it routes work to the 28 specialised review skills, then synthesises their findings into one consolidated report.
+A dispatch skill that turns a mixed pile of SQL Server artifacts (or a symptom description) into a single, evidence-backed performance review. It does not redefine any checks — it routes work to the 29 specialised review skills, then synthesises their findings into one consolidated report.
 
 The orchestrator is **strictly offline**: it reads files the user provides, generates capture-script bundles when artifacts are missing, and emits analysis reports. It never opens a connection to a SQL Server. All execution against the database is the user's action.
 
@@ -99,6 +99,7 @@ Content-based, not extension-reliant:
 | `ReportServerService_<timestamp>.log` trace lines, `<RStrace>` / `<Service>` config sections from `ReportingServicesService.exe.config` / `RSReportServer.config`, `ExecutionLog3` columns, "Report Server Windows Service" Event Log entries | ssrstracelog-review |
 | `\\<host>\Process(sqlservr)\% Processor Time`-style counter paths as CSV column headers (a `relog` export), `Processor(_Total)`, `LogicalDisk(*)`, `Memory\Available MBytes` columns | sqlperfmon-review |
 | Two captures of the same workload labelled by period or server (baseline/current, before/after, Monday/Tuesday), `capture-workload-windows.sql` output with `baseline_*` and `current_*` columns, or a request to compare two periods | sqlworkload-compare |
+| `DBCC CHECKDB`/`CHECKTABLE` output (`CHECKDB found N allocation errors and N consistency errors`, `Msg 89xx`, `Msg 2570`), `suspect_pages` rows, `sys.dm_hadr_auto_page_repair` rows, `capture-corruption-evidence.sql` output, a SUSPECT or RECOVERY_PENDING database, or a plan that contains `REPAIR_ALLOW_DATA_LOSS` | sqlcorruption-review |
 | Ambiguous `.txt` | Inspect first 100 lines, pick the highest-priority match; ask the user if still ambiguous |
 
 ## Capture Coverage Pre-flight
@@ -137,6 +138,7 @@ Example hypotheses:
 | Kerberos auth fail | NTLM fallback, login burst, setspn output present | sqlspn-review → sqlerrorlog-review (login burst correlation) |
 | Workload regression | Two plans for same query, dates differ, durations diverge | sqlplan-compare → sqlplan-review on both |
 | Period regression | Two workload captures from different periods or servers; "it was fast last week", "slow since the upgrade" | sqlworkload-compare → sqlplan-compare on its top regression → sqldbconfig-review on configuration differences |
+| Database corruption | CHECKDB errors, Msg 823/824/825/832, suspect pages, SUSPECT database, a proposed repair | sqlcorruption-review first → sqlerrorlog-review (timeline, E15/E16) → sqldiskio-review (volume health) → sqlhadr-review if the database is in an AG |
 
 Record hypotheses with initial confidence (HIGH / MEDIUM / LOW). Confidence updates as probes complete.
 
@@ -160,6 +162,7 @@ The default DAG starts with these static edges (loaded into context here for the
 - `sqlplan-compare` for plan pairs; `sqldeadlock-review` for deadlock XML
 - `sqlerrorlog-review` → `sqlclusterlog-review` → `sqlhadr-review` for AG / failover questions
 - `sqlspn-review` for Kerberos / login signals
+- `sqlcorruption-review` before any performance skill when corruption evidence is present: data at risk outranks slow queries, and its Safety Rules and repair gate apply to the consolidated report as well
 
 Dynamic edges open during the walk — e.g., `sqlplan-review` firing S9 opens an edge to `sqlquerystore-review` for plan-instability confirmation even when Query Store is not in the initial DAG (resulting in a Missing Artifact entry if no Query Store output is in the input).
 
@@ -468,6 +471,7 @@ Each conflict explicit with both sides cited. Empty section if no conflicts dete
 |-------|--------|
 | sqldeadlock-review | No deadlock XML in input |
 | sqlblocking-review | No blocking chain or blocked process report in input |
+| sqlcorruption-review | No CHECKDB output, corruption error, suspect page or non-ONLINE database in input |
 | sqlclusterlog-review | No CLUSTER.LOG in input |
 | ... | ... |
 
@@ -573,3 +577,4 @@ Create directories as needed. When `--verbose` is not present, write nothing to 
 - `/sqlmemory-review` — Server memory pressure analysis (PLE, memory clerks, memory grants). Routed when `sys.dm_os_memory_clerks`, `sys.dm_os_sys_info`, or memory grant queue output is present.
 - `/sqldiskio-review` — File-level I/O latency and auto-growth analysis. Routed when `sys.dm_io_virtual_file_stats` or auto-growth trace output is present.
 - `/sqlencryption-review` — Full SQL Server encryption posture analysis (TDE, Always Encrypted, CLE, TLS, key hierarchy). Routed when encryption DMV output, certificate data, or an explicit encryption audit request is present.
+- `/sqlcorruption-review` — Database corruption evidence analysis. Routed when CHECKDB output, errors 823/824/825/829/832, `suspect_pages` rows, a SUSPECT database or a proposed `REPAIR_ALLOW_DATA_LOSS` is present. Runs before the performance skills.
