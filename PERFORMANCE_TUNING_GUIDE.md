@@ -29,6 +29,7 @@ A decision guide for choosing the right skill — or combination of skills — f
 | [`sqlmemory-review`](#sqlmemory-review) | `/sqlmemory-review` | `sys.dm_os_memory_clerks`, `sys.dm_exec_query_memory_grants`, PLE counter, `sys.dm_os_sys_memory` output | Memory pressure analysis — 20 checks (O1–O20): PLE, plan cache bloat, memory grants queue, oversized grants, ColumnStore/XTP footprint, OS pressure notifications, LPIM, Max Server Memory |
 | [`sqlperfmon-review`](#sqlperfmon-review) | `/sqlperfmon-review`, `/perfmon-review`, `/perfmon` | `relog` CSV from a `.blg`, Perfmon CSV, or `sys.dm_os_performance_counters` output | Windows Perfmon counter analysis — 15 checks (PM1–PM15): SQL process CPU saturation, non-SQL CPU competition, privileged/kernel time share, page life expectancy shape, virtual address space growth, OS available memory, per-volume disk latency, hot volume masked by `_Total`, compile and recompile rates against batch throughput, plan cache object growth by cache type, batch request baseline shift, client cancellation rate, counter collection integrity |
 | [`sqlworkload-compare`](#sqlworkload-compare) | `/sqlworkload-compare`, `/workload-compare`, `/compare-workload`, `/slow-vs-fast` | Two captures of the same workload — `capture-workload-windows.sql` output (Query Store, two windows), or trace aggregates, `sys.dm_exec_query_stats` snapshot pairs, and configuration/wait output from each side | Two-capture workload comparison — 14 checks (WC1–WC14): comparability, per-query regression matched by `query_hash` and ranked by added time, regression class (CPU-, reads-, wait-driven), new/disappeared heavy queries, volume shifts, configuration/version/database-option differences, wait-profile shift |
+| [`sqlcorruption-review`](#sqlcorruption-review) | `/sqlcorruption-review`, `/corruption-review`, `/checkdb-review`, `/sqlcorruption` | `DBCC CHECKDB` output, errors 823/824/825/832, `msdb.dbo.suspect_pages`, backup history — or `capture-corruption-evidence.sql` output | Database corruption review — 29 checks (CR1–CR29): evidence quality, damage class, the recovery path that loses the least data, and prevention gaps. Withholds data-loss repair commands until a restore is shown not to be viable |
 | [`sqldiskio-review`](#sqldiskio-review) | `/sqldiskio-review` | `sys.dm_io_virtual_file_stats` snapshot pair, `sys.master_files`, default trace auto-growth events | File-level I/O analysis — 15 checks (Z1–Z15): data/log latency, hot file, stall ratio, storage placement, TempDB co-location, auto-growth sizing and timing, I/O trend worsening |
 | [`sqlencryption-review`](#sqlencryption-review) | `/sqlencryption-review`, `/tde-review`, `/encryption-review`, `/tls-review`, `/ledger-review`, `/ssisdb-review`, `/data-masking-review` | `sys.databases`, `sys.dm_database_encryption_keys`, `sys.certificates`, `sys.symmetric_keys`, `sys.master_key_passwords`, `sys.masked_columns`, `msdb.dbo.backupset`, `sys.dm_exec_connections`, and related DMV output | Full encryption posture analysis — 112 checks (A1–A112) across 20 categories: TDE, Always Encrypted, CLE, backup encryption, transport/TLS, certificate lifecycle, key management, DMK/SMK hierarchy (including sp_control_dbmasterkey_password/SSISDB), EKM/AKV, compliance, TLS hardening, AE enclave/driver, key lifecycle, Ledger, Azure, DDM patterns, compliance explicit (PCI-DSS v4/HIPAA/GDPR/FedRAMP), operational validation (job step passwords/plan cache/AKV soft-delete), advanced crypto (PBKDF1/HASHBYTES/NTLM/SB certs) |
 | [`sqlbootstraplog-review`](#sqlbootstraplog-review) | `/sqlbootstraplog-review`, `/bootstrap-log`, `/setup-log` | `Summary.txt`, `Detail.txt`, MSI logs, `ConfigurationFile.ini`, `SystemConfigurationCheck_Report.htm` from the Setup Bootstrap Log folder | SQL Server Setup Bootstrap log analysis — 25 checks (U1–U25): failed install/patch outcome and exit-code extraction, failed setup rules (pending reboot, disk space, accounts, prerequisites, cluster), Detail.txt exception and MSI "Return value 3" forensics, ConfigurationFile.ini review (service accounts, IFI, TempDB layout, security surface, directory placement) |
@@ -203,6 +204,26 @@ Run `skills/sqlblocking-review/scripts/capture-blocking.sql` while the blocking 
 ```
 
 The one question to answer first is whether the head blocker is **sleeping with an open transaction** (BL9/BL10 — it will not clear; kill it, then fix the client's error handling) or **actively running** (BL8 — it clears when the query finishes; tune the query instead).
+
+---
+
+### "CHECKDB reports errors, or a database is SUSPECT"
+
+**Use: `/sqlcorruption-review`**
+
+Do not restart, detach, or repair the database first. Keep every existing backup, stop the jobs that delete backups, and take an ordinary log backup if the database is online. Take a tail-log backup only when you are about to restore, because `WITH NORECOVERY` takes the database offline. Then collect the evidence: the complete `DBCC CHECKDB (<database>) WITH NO_INFOMSGS, ALL_ERRORMSGS` output, plus `skills/sqlcorruption-review/scripts/capture-corruption-evidence.sql`, which is read-only and does not run CHECKDB itself.
+
+```
+/sqlcorruption-review checkdb_output.txt evidence.txt
+```
+
+The skill applies 29 checks (CR1–CR29). It answers in this order:
+
+1. **What is damaged?** Damage confined to nonclustered indexes (CR9) is fixed by recreating the index and needs no repair. Damage in table data (CR10) needs a page or full restore. Damage in allocation pages or system tables (CR11, CR12) needs a restore.
+2. **What can you restore from?** The newest clean backup and an unbroken log chain (CR16, CR18) decide how much data is lost.
+3. **Why was it not caught sooner?** CHECKDB age, checksums, backup retention, replica coverage and Agent alerts (CR24–CR28).
+
+Follow with `/sqlerrorlog-review` for the timeline and `/sqldiskio-review` for the volume that returned the bad pages.
 
 ---
 
@@ -565,6 +586,7 @@ AG failover / unexpected downtime / auth failure
 | Two workload captures (baseline and current period, or two servers) — Query Store windows, trace aggregates, DMV snapshot pairs | `/sqlworkload-compare` |
 | Deadlock XML / `.xdl` file | `/sqldeadlock-review` |
 | Blocking chain DMV output, blocked process report XML, `sp_who2` `BlkBy` output | `/sqlblocking-review` |
+| `DBCC CHECKDB` output, `suspect_pages` rows, errors 823/824/825/832, or a damaged database's backup history | `/sqlcorruption-review` |
 | Folder of `.sqlplan` files | `/sqlplan-batch` |
 | `sys.query_store_*` DMV output | `/sqlquerystore-review` |
 | `collect.proc_stats` report query output (Q1–Q5 from `04_report_queries.sql`) | `/sqlprocstats-review` |
@@ -638,6 +660,15 @@ Work stalls, then either clears on its own or ends in application timeouts.
 1. **`/sqlblocking-review`** — capture the blocking chain and find the head blocker. If the incident is already over, it works the historical evidence instead (BL37–BL42: instance-wide lock wait share, per-index lock hot spots from `sys.dm_db_index_operational_stats`, Query Store lock waits) and names the capture to enable before the next one. The head blocker's `status`, `wait_type`, and `open_transaction_count` decide the response: sleeping with an open transaction (BL9/BL10) needs a `KILL` and a client-side fix; a running query (BL8) needs tuning; a rollback (BL11) needs patience.
 2. **`/sqlwait-review`** — sizes the problem: how much of the instance's wait time is `LCK_M_*` rather than I/O or CPU.
 3. Common durable fixes: shorten transactions (BL24), enable RCSI so readers stop waiting on writers (BL29), batch large writes so they stop escalating to table locks (BL16), and turn on the blocked process report so the next occurrence is captured (BL31–BL33).
+
+### Corruption (errors 823, 824, 825, or CHECKDB errors)
+
+A query fails with an I/O or checksum error, CHECKDB reports consistency errors, or a database goes SUSPECT.
+
+1. **`/sqlcorruption-review`** — classifies the damage and picks the recovery path. This comes before any performance work.
+2. **`/sqlerrorlog-review`** — finds the first page error (E16) and any slow I/O before it (E15).
+3. **`/sqldiskio-review`** — checks the volume that holds the damaged file. Restoring onto the same failing storage damages the data again.
+4. If the database is in an availability group, **`/sqlhadr-review`** — replica health before a failover or re-seed.
 
 ### Deadlocks (error 1205)
 
@@ -790,6 +821,14 @@ Two Periods               │  Baseline vs current capture of one workload
                           │  (CPU / reads / wait), new and gone queries,
                           │  volume shifts, config/version/DB-option and
                           │  wait-profile differences
+
+Corruption Evidence       │  CHECKDB output, page errors, backup history
+──────────────────────────┼─────────────────────────────────────────
+/sqlcorruption-review     │  Integrity: what is damaged, and which recovery
+                          │  path loses the least data?
+                          │  29 checks CR1–CR29: evidence quality, damage
+                          │  class, restore / log chain / repair gate,
+                          │  CHECKDB age, checksums, alerts
 ```
 
 ---
@@ -815,6 +854,17 @@ RECONFIGURE;
 
 then capture `blocked_process_report` in an Extended Events session with `STARTUP_STATE = ON`, and paste the report XML into `/sqlblocking-review`.
 
+
+### Corruption evidence (CHECKDB output, suspect pages, backup history)
+
+Write the complete CHECKDB output to a file, because the summary lines at the end matter as much as the errors:
+
+```
+sqlcmd -S <server> -E -Q "DBCC CHECKDB (N'<database>') WITH NO_INFOMSGS, ALL_ERRORMSGS" -o checkdb_output.txt
+sqlcmd -S <server> -E -i skills/sqlcorruption-review/scripts/capture-corruption-evidence.sql -o evidence.txt
+```
+
+CHECKDB is I/O-heavy and creates an internal database snapshot, so choose the time with care on a busy server. The evidence script is read-only and light. Paste both files into `/sqlcorruption-review`.
 
 ### Wait statistics output (sys.dm_os_wait_stats)
 
@@ -1058,8 +1108,9 @@ Each check has an ID you can use when discussing findings or searching the `refe
 
 | `BL1–BL55` | `sqlblocking-review` | Blocking: head blocker identification, long lock wait, chain depth, fan-out, cross-database chain, concurrency exhaustion, chronic head blocker, long-running query at head, sleeping session with open transaction, orphaned transaction, rollback state, client not consuming results, client/server distributed deadlock, non-lock wait at head, maintenance at head, lock escalation, object-level X lock, Sch-M blocking, hot resource, key-range locks, conversion wait, application lock, lock footprint, long open transaction, transaction across round-trips, elevated isolation, implicit transactions, lock hints, RCSI candidate, version store effects, blocked process threshold off/ineffective, no capture target, escalation overrides, scan-driven footprint, ADR/optimized locking, instance-wide lock wait share, per-index lock hot spots, escalation attempts per index, Query Store lock waits, blocking counters, sampled blocking log, queued Sch-M behind a benign reader, statistics update blocking, lock partitioning, unindexed foreign key, trigger/cascade, write locking rows it reads, ORM/driver defaults, timeout and retry policy, Azure platform differences, readable secondary redo, commit acknowledgement wait, alerting path | 55 |
 | `WC1–WC14` | `sqlworkload-compare` | Two-capture workload comparison: capture comparability, per-query regression and improvement matched by query_hash (full outer match, ranked by added time), new and disappeared heavy queries, systemic regression, regression class (CPU-, reads-, wait-driven), execution-volume shift, sp_configure / server property / database option / database-scoped configuration differences, wait-profile shift per second per CPU | 14 |
+| `CR1–CR29` | `sqlcorruption-review` | Database corruption: 823/824 page errors, read-retry (825) and memory (832) errors, suspect pages, incomplete and reduced-coverage CHECKDB runs, transient errors, counting errors, nonclustered index damage, table data damage, allocation pages, system tables, out-of-range values (2570), memory-optimized and FILESTREAM, database state, clean backup, page restore, log chain, rebuilt log, premature data-loss repair, post-repair steps, harmful actions, automatic page repair, CHECKDB age, checksums, retention, replica coverage, Agent alerts, recurring corruption | 29 |
 
-**Total: 950 checks across all skills.**
+**Total: 979 checks across all skills.**
 
 ---
 
@@ -1131,6 +1182,7 @@ cp -r skills/sqlindex-advisor ~/.claude/skills/sqlindex-advisor
 cp -r skills/sqlplan-compare       ~/.claude/skills/sqlplan-compare
 cp -r skills/sqldeadlock-review      ~/.claude/skills/sqldeadlock-review
 cp -r skills/sqlblocking-review    ~/.claude/skills/sqlblocking-review
+cp -r skills/sqlcorruption-review  ~/.claude/skills/sqlcorruption-review
 cp -r skills/sqlplan-batch         ~/.claude/skills/sqlplan-batch
 
 # Or install all at once

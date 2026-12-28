@@ -144,7 +144,7 @@ Run these first to determine if SQL Server is under immediate memory pressure.
 ### O2 — PLE Declining Trend
 - **Trigger:** Multiple PLE snapshots show a monotonically decreasing pattern over ≥ 3 data points, with a rate of decline ≥ 10 s per minute
 - **Severity:** Warning if 10–59 s/min decline; Critical if ≥ 60 s/min decline
-- **Fix:** A sustained PLE drop means the buffer pool is being churned. Identify the source: correlate PLE drop timestamps with batch execution times in `/sqltrace-review` or Query Store. Common causes: a newly deployed query causing a large table scan, a growing database whose working set no longer fits in memory, or a maintenance job (REBUILD, DBCC CHECKDB) running without `WITH TABLOCK` / `WITH PHYSICAL_ONLY` limits.
+- **Fix:** A sustained PLE drop means the buffer pool is being churned. Identify the source: correlate PLE drop timestamps with batch execution times in `/sqltrace-review` or Query Store. Common causes: a newly deployed query causing a large table scan, a growing database whose working set no longer fits in memory, or a maintenance job (REBUILD, DBCC CHECKDB) running without `WITH TABLOCK` / `WITH PHYSICAL_ONLY` limits (both reduce what CHECKDB checks, so keep a periodic full check; see `/sqlcorruption-review` CR6).
 
 ### O3 — NUMA Node PLE Imbalance
 - **Trigger:** When multiple `Buffer Node` PLE counters are present (multi-NUMA system), any node's PLE is < 50% of the maximum node PLE

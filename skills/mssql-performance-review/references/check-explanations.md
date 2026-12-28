@@ -51,6 +51,7 @@ When the user describes a symptom but supplies no (or insufficient) artifacts, t
 | Slow specific procedure | tsql-review on source → sqlplan-review on plan from cache → sqlstats-review |
 | Recent regression (worked yesterday, slow today) | sqlquerystore-review → sqlplan-compare (before/after) |
 | AG failover | sqlerrorlog-review → sqlclusterlog-review → sqlhadr-review |
+| CHECKDB errors, 823/824, or a SUSPECT database | sqlcorruption-review first → sqlerrorlog-review → sqldiskio-review |
 | Deadlock errors | system_health XE (capture) → sqldeadlock-review |
 | Mystery slowness | sqlwait-review first (cheapest), then drill based on dominant wait |
 | Login failures / Kerberos | sqlerrorlog-review (burst detection) → sqlspn-review |
@@ -71,6 +72,7 @@ A hypothesis is a class of root cause plus the evidence that would confirm it. T
 | Lock / blocking | LCK_M_* waits dominant + lock escalation events + plan shows page-level locks on hot table | LCK waits trivial; isolation-level appropriate; no escalation |
 | Deadlock pattern | Deadlock XML + repeating signature (same procs, same tables) | Single-occurrence deadlock with novel resources — different root cause |
 | AG / failover | ERRORLOG lease expiry + CLUSTER.LOG health check failure aligned in time + AG state change | One symptom only without temporal correlation — different root cause |
+| Database corruption | CHECKDB errors, or 823/824 with matching `suspect_pages` rows | Complete, full-coverage CHECKDB with no errors, and no 823/824 logged — an intermittent error still needs a cause |
 | Kerberos auth | Login burst + NTLM fallback evidence + missing/duplicate SPN | Login burst from app pool restart — not Kerberos |
 
 The "Refuting evidence" column drives the adversarial pass (see `references/adversarial-prompts.md`).

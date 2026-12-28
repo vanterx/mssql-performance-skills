@@ -678,6 +678,7 @@ declare -A P2S=(
     [BL]="sqlblocking-review"
     [PM]="sqlperfmon-review"
     [WC]="sqlworkload-compare"
+    [CR]="sqlcorruption-review"
 )
 while IFS='|' read -r _ id _rest; do
     id="${id// /}"

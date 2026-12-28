@@ -618,16 +618,16 @@ Problem — torn write caused by storage controller failure:
 ```
 
 Fix sequence:
-1. Do not bring the database offline yet — run DBCC CHECKDB in REPAIR_REBUILD mode first
-2. Verify most recent backup is intact: `RESTORE VERIFYONLY FROM DISK = N'path\backup.bak'`
-3. If backup is valid, restore; if not, engage Microsoft Support
+1. Do not repair, detach or restart. Run `DBCC CHECKDB` with no repair option and keep all of its output
+2. Keep every backup. A backup is proven clean only by restoring it elsewhere and running CHECKDB on it; `RESTORE VERIFYONLY` does not check the data
+3. Run `/sqlcorruption-review` to classify the damage and choose the recovery path
 
 **Fix options**
 1. Run `DBCC CHECKDB ([database]) WITH NO_INFOMSGS` to assess corruption scope
-2. Restore from the most recent verified backup if corruption is widespread
+2. Restore from a backup taken before the damage, unless only nonclustered indexes are damaged; recreate those instead
 3. Investigate storage hardware: disk S.M.A.R.T. data, RAID controller cache battery status
 
-**Related checks:** E7, E15
+**Related checks:** E7, E15, `/sqlcorruption-review`
 
 ---
 

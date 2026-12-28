@@ -243,14 +243,17 @@ EXEC xp_readerrorlog 0, 1, NULL, NULL, @start, NULL, N'desc';
   `DBCC CHECKDB found` with error counts > 0, `Error: 823` (OS-level I/O failure — Windows API
   returned an error), `Error: 824` (logical consistency check failure — Windows I/O succeeded but
   SQL detected corruption on the page), or `Error: 825` (read succeeded after retry — transient
-  storage issue; Warning severity; indicates potential hardware degradation)
-- **Severity:** Critical for Msg 823 and Msg 824 (data corruption confirmed); Warning for Msg 825
+  storage issue; Warning severity; indicates potential hardware degradation), `Error: 829` (page
+  marked for restore), or `Error: 832` (page changed in memory — suspect RAM)
+- **Severity:** Critical for Msg 823, 824, 829 and 832 (data corruption or memory fault); Warning for Msg 825
   (read ultimately succeeded but is a precursor to harder failures — investigate storage hardware
   immediately); Critical if DBCC CHECKDB reports allocation or consistency errors
 - **Fix:** Run `DBCC CHECKDB ([database]) WITH NO_INFOMSGS` immediately to assess scope. Do
-  not attempt to repair until a current, verified backup exists. For `REPAIR_ALLOW_DATA_LOSS`,
-  treat it as a last resort — restore from backup is always preferable. Investigate E15 (I/O
-  latency) and storage hardware health as root causes.
+  not repair before the damage is classified. Index-only damage is fixed by recreating the index;
+  otherwise restore from a backup taken before the damage. `REPAIR_ALLOW_DATA_LOSS` is the last
+  resort. Keep every existing backup. Investigate E15 (I/O
+  latency) and storage hardware health as root causes. Run `/sqlcorruption-review` with the
+  CHECKDB output to classify the damage and choose the recovery path.
 
 ### E17 — TempDB Space Exhaustion
 - **Trigger:** Log contains `Could not allocate space` combined with `in database 'tempdb'`
@@ -561,5 +564,7 @@ Create directories as needed. When `--verbose` is not present, write nothing to 
 - `/sqlspn-review` — when E22 (login failure burst) shows Kerberos-specific errors (17806, 17807,
   error 0x8009030c) or "Login failed for user 'NT AUTHORITY\ANONYMOUS LOGON'", sqlspn-review
   identifies the missing or duplicate SPN and delegation misconfiguration as root cause
+- `/sqlcorruption-review` — when E16 (corruption warning) fires, it works out what is damaged, which
+  recovery path loses the least data (CR9–CR20), and why the damage went unnoticed (CR24–CR28)
 
 - **mssql-performance-review** — Orchestrator that routes mixed artifacts to multiple specialised skills (this one included), runs an adversarial root-cause check, and produces a single consolidated report with evidence chain, risk-rated fixes, and rollback. Use when you have several artifact types together or describe a symptom without knowing which skill to run.

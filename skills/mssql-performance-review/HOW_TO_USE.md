@@ -147,6 +147,7 @@ The orchestrator answers questions as well as commands. Give it the artifacts an
 | Which queries were waiting rather than running, and on what? | Wait-bound query attribution (trace batches joined to `sys.dm_exec_requests` snapshots) |
 | What changed between the fast run and the slow run? | `sqlworkload-compare` for two periods, `sqlplan-compare` for one query's two plans |
 | Why did the availability group fail over at 02:14? | `sqlerrorlog-review` → `sqlclusterlog-review` → `sqlhadr-review` |
+| Is this database corrupt, and how do we recover it with the least data loss? | `sqlcorruption-review`, then `sqlerrorlog-review` for the timeline and `sqldiskio-review` for the volume |
 | Do these captures cover the incident at all? | Capture coverage pre-flight (runs before every review) |
 | Give me a prioritised summary: what to fix first, how risky it is, and how to undo it. | The orchestrator's Consolidated Fix Priority |
 

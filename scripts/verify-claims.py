@@ -109,6 +109,39 @@ SKILL_FILE_RE = re.compile("skills/[^/]+/SKILL" + chr(92) + ".md$")
 # ---------------------------------------------------------------------------
 UNVERIFIED_CLAIMS: Sequence[Dict[str, object]] = (
     {
+        # sqlcorruption-review CR8. Gail Shaw's guidance; Learn says only that
+        # not every REPAIR_ALLOW_DATA_LOSS repair loses data.
+        "name": "8914-only / 8964-only repair loses no further data",
+        "asserts": re.compile(r"loses\s+no\s+further\s+data", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # sqlcorruption-review CR11. Gail Shaw and Paul Randal; Learn documents
+        # the messages and the page-restore exclusion, not the repair limit.
+        "name": "PFS page with a damaged header has no working repair",
+        "asserts": re.compile(r"damaged\s+header\s+has\s+no\s+working\s+repair", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # sqlcorruption-review CR24. Learn documents no CHECKDB interval.
+        "name": "7-day / 14-day clean CHECKDB levels",
+        "asserts": re.compile(r"clean\s+CHECKDB\s+(?:is\s+)?older\s+than\s+14\s+days", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # sqlcorruption-review CR27. Paul Randal; Learn does not state it.
+        "name": "one replica's storage damage says nothing about the others",
+        "asserts": re.compile(r"clean\s+(?:secondary|check\s+on\s+one\s+copy)\s+says\s+nothing\s+about", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
+        # sqlcorruption-review CR24. Community-sourced; Learn says only
+        # "last successful DBCC CHECKDB" and is silent on PHYSICAL_ONLY.
+        "name": "PHYSICAL_ONLY moves LastGoodCheckDbTime",
+        "asserts": re.compile(r"moves\s+the\s+last-good\s+date", re.I),
+        "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
+    },
+    {
         "name": "per-thread elapsed/CPU aggregation rule",
         "asserts": re.compile(r"`?MAX`?\s+for\s+elapsed", re.I),
         "marker": re.compile(r"Unverified\s+against\s+Microsoft\s+Learn", re.I),
@@ -212,6 +245,24 @@ _ENC_BAD_LITERAL_WHY = ("sys.column_encryption_key_values has no create_date; sy
                         "class_desc values are SYMMETRIC_KEYS and CERTIFICATE")
 
 CLAIM_SENTINELS: Sequence[Dict[str, object]] = (
+    {
+        "path": "skills/sqlcorruption-review/SKILL.md",
+        "kind": "must_not",
+        "pattern": re.compile(r"SGAM, PFS\), restore the page", re.I),
+        "why": "header, boot and allocation pages cannot be page-restored",
+    },
+    {
+        "path": "skills/VERSION_COMPATIBILITY.md",
+        "kind": "must_not",
+        "pattern": re.compile(r"Agent alerts still apply", re.I),
+        "why": "SQL Server Agent alerts are not supported in Azure SQL Managed Instance",
+    },
+    {
+        "path": "skills/sqlerrorlog-review/references/check-explanations.md",
+        "kind": "must_not",
+        "pattern": re.compile(r"CHECKDB in REPAIR_REBUILD mode first", re.I),
+        "why": "E16 told readers to start with a repair option before classifying the damage",
+    },
     {
         "path": "skills/sqlplan-review/SKILL.md",
         "kind": "must",

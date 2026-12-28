@@ -751,6 +751,8 @@ Derive `<input-prefix>` from the AG name, filename stem, or `run` as fallback.
 - `/sqlmigration-review` — Dispatches AG-as-migration-mechanism findings here (edition limits
   on Basic/Contained AG, distributed AG topology gaps) when AG seeding is the chosen migration
   mechanism.
+- `/sqlcorruption-review` — CR27 checks that CHECKDB runs on every replica, starting with the one the
+  backup preference selects; run it when a replica reports page errors.
 
 - **mssql-performance-review** — Orchestrator that routes mixed artifacts to multiple
   specialised skills (this one included). Use when you have several artifact types together

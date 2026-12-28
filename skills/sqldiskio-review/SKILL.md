@@ -243,6 +243,7 @@ Present findings in this order:
 - `/sqlmemory-review` — low PLE (O1) often manifests as high read latency (Z1) because the buffer pool can't keep the working set in memory; fix memory first, then reassess I/O
 - `/sqltrace-review` — identifies which queries are generating the most physical I/O, pairing trace patterns with file-level stats
 - `/sqlplan-review` — scan operators (N17–N19) explain why a single query is driving high read I/O; key lookups (N3) translate to random I/O on data files
+- `/sqlcorruption-review` — errors 823, 824 or 825 on a file reviewed here mean the storage returned bad data, not only slow data; that skill classifies the damage and the recovery path (CR1, CR2, CR29)
 
 ---
 

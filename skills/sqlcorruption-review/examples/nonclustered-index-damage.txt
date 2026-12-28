@@ -1,0 +1,78 @@
+Capture notes (from the DBA on call)
+------------------------------------
+Server HBR-SQL02, SQL Server 2019 Enterprise, standalone (no availability group).
+Captured Tue 2026-11-17 08:20 with capture-corruption-evidence.sql, plus the CHECKDB job output.
+The weekly CHECKDB job failed on Sunday. The vendor's advice for tonight's window (19:00) is:
+  1. ALTER DATABASE HarborOrders SET SINGLE_USER
+  2. DBCC CHECKDB (HarborOrders, REPAIR_ALLOW_DATA_LOSS)
+  3. Back to MULTI_USER
+Backups are kept for 14 days. Nobody has copied the files. Application owner has not been asked about data loss.
+
+=== CHECKDB job output, Sun 2026-11-15 23:00 ===
+Command: DBCC CHECKDB (N'HarborOrders') WITH NO_INFOMSGS
+
+Msg 8939, Level 16, State 98, Line 1
+Table error: Object ID 1013578649, index ID 4, partition ID 72057594044219392, alloc unit ID 72057594049986560 (type In-row data), page (1:48213). Test (IS_OFF (BUF_IOERR, pBUF->bstat)) failed. Values are 133129 and -4.
+Msg 8928, Level 16, State 1, Line 1
+Object ID 1013578649, index ID 4, partition ID 72057594044219392, alloc unit ID 72057594049986560 (type In-row data): Page (1:48213) could not be processed. See other errors for details.
+Msg 8976, Level 16, State 1, Line 1
+Table error: Object ID 1013578649, index ID 4, partition ID 72057594044219392, alloc unit ID 72057594049986560 (type In-row data). Page (1:48213) was not seen in the scan although its parent (1:48102) and previous (1:48212) refer to it. Check any previous errors.
+Msg 8978, Level 16, State 1, Line 1
+Table error: Object ID 1013578649, index ID 4, partition ID 72057594044219392, alloc unit ID 72057594049986560 (type In-row data). Page (1:48214) is missing a reference from previous page (1:48213). Possible chain linkage problem.
+CHECKDB found 0 allocation errors and 4 consistency errors in table 'ShipmentLine' (object ID 1013578649).
+CHECKDB found 0 allocation errors and 4 consistency errors in database 'HarborOrders'.
+repair_allow_data_loss is the minimum repair level for the errors found by DBCC CHECKDB (HarborOrders).
+
+=== Indexes on dbo.ShipmentLine ===
+index_id  name                          type_desc     is_unique  is_primary_key  key_columns            included_columns  compression  size_mb
+1         PK_ShipmentLine               CLUSTERED     1          1               ShipmentLineId         -                 PAGE         6144
+2         IX_ShipmentLine_ShipmentId    NONCLUSTERED  0          0               ShipmentId             Quantity          PAGE         1210
+4         IX_ShipmentLine_CarrierId     NONCLUSTERED  0          0               CarrierId, ShippedOn   Weight            PAGE         1380
+
+--- 2. Database state ---
+name          state_desc  user_access_desc  recovery_model_desc  page_verify_option_desc  last_good_checkdb        days_since_good_checkdb
+HarborOrders  ONLINE      MULTI_USER        FULL                 CHECKSUM                 2026-11-08 23:41:07.310  9
+HarborAudit   ONLINE      MULTI_USER        SIMPLE               CHECKSUM                 2026-11-15 23:58:44.020  2
+
+--- 4. Suspect pages ---
+rows_in_table  row_limit
+1              1000
+database_name  database_id  file_id  page_id  event_type  event_type_desc  error_count  last_update_date
+HarborOrders   6            1        48213    2           bad checksum     3            2026-11-15 23:12:26.443
+
+--- 5. Backup history (HarborOrders, last 14 days, full backups listed; 336 hourly log backups summarised) ---
+type  backup_finish_date   has_backup_checksums  is_damaged  physical_device_name
+D     2026-11-08 02:21:15  1                     0           \\hbr-bak01\sql\HarborOrders_full_20261108.bak
+D     2026-11-15 02:22:40  1                     0           \\hbr-bak01\sql\HarborOrders_full_20261115.bak
+L     336 hourly backups, 2026-11-03 09:00 to 2026-11-17 08:00, has_backup_checksums = 0 on all, is_damaged = 0 on all
+
+--- 6. Log chain gaps ---
+(0 rows)
+
+--- 8. Agent alerts ---
+message_id  alert_name  enabled  operators_notified
+823         NULL        NULL     0
+824         NULL        NULL     0
+825         NULL        NULL     0
+829         NULL        NULL     0
+832         NULL        NULL     0
+
+name           severity  enabled  operators_notified
+Severity 019   19        1        1
+Severity 020   20        1        1
+Severity 021   21        1        1
+Severity 022   22        1        1
+Severity 023   23        1        1
+Severity 024   24        1        1
+Severity 025   25        1        1
+
+--- 9. ERRORLOG entries ---
+2026-11-12 04:10:09.12 spid61      Error: 825, Severity: 10, State: 2.
+2026-11-12 04:10:09.12 spid61      A read of the file 'E:\Data\HarborOrders.mdf' at offset 0x0000000fa3a000 succeeded after failing 1 time(s) with error: incorrect checksum (expected: 0x2b91d6f0; actual: 0x2b91d6f2). Additional messages in the SQL Server error log and system event log may provide more detail. This error condition threatens database integrity and must be corrected.
+2026-11-15 23:12:26.44 spid74      Error: 824, Severity: 24, State: 2.
+2026-11-15 23:12:26.44 spid74      SQL Server detected a logical consistency-based I/O error: incorrect checksum (expected: 0x7532c420; actual: 0x320e4240). It occurred during a read of page (1:48213) in database ID 6 at offset 0x000000178aa000 in file 'E:\Data\HarborOrders.mdf'.
+2026-11-15 23:44:51.87 spid74      DBCC CHECKDB (HarborOrders) WITH no_infomsgs executed by HARBOR\svc_sqlagent found 4 errors and repaired 0 errors. Elapsed time: 0 hours 44 minutes 51 seconds.
+
+--- 10. Coverage limits in the current database (HarborOrders) ---
+(0 filegroups of type FD or FX)
+(0 disabled indexes)
